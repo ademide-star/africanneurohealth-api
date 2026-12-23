@@ -1,4 +1,8 @@
-""" African NeuroHealth Intelligence — FastAPI Backend Loads your trained .pkl models and serves predictions to the HTML frontend. Deploy on Render (free tier) at: https://africanneurohealth-api-jhke.onrender.com """
+"""
+African NeuroHealth Intelligence — FastAPI Backend
+Loads your trained .pkl models and serves predictions to the HTML frontend.
+Deploy on Render (free tier) at: https://africanneurohealth-api-jhke.onrender.com
+"""
 
 from fastapi import FastAPI, HTTPException, Header
 from fastapi.middleware.cors import CORSMiddleware
@@ -149,7 +153,7 @@ def health():
 
 
 # ════════════════════════════════════════════
-# STROKE PREDICTION
+#  STROKE PREDICTION
 # ════════════════════════════════════════════
 
 class StrokeInput(BaseModel):
@@ -216,7 +220,11 @@ def safe_float(val, default=0.0):
 
 
 def build_stroke_df(data: StrokeInput) -> pd.DataFrame:
-    """ Build the exact DataFrame the stroke model expects. Columns/order here match model.feature_names_in_ exactly — do not add, remove, or reorder without re-checking feature_names_in_ on the .pkl. """
+    """
+    Build the exact DataFrame the stroke model expects.
+    Columns/order here match model.feature_names_in_ exactly — do not add,
+    remove, or reorder without re-checking feature_names_in_ on the .pkl.
+    """
     expected = [
         'gender', 'age', 'hypertension', 'heart_disease', 'ever_married',
         'work_type', 'Residence_type', 'avg_glucose_level', 'bmi',
@@ -370,7 +378,7 @@ def _stroke_recommendations(d: StrokeInput, level: str) -> list:
 
 
 # ════════════════════════════════════════════
-# DEMENTIA PREDICTION
+#  DEMENTIA PREDICTION
 # ════════════════════════════════════════════
 
 class DementiaInput(BaseModel):
@@ -429,7 +437,11 @@ class DementiaInput(BaseModel):
 
 
 def build_dementia_df(data: DementiaInput) -> pd.DataFrame:
-    """ Build the exact DataFrame the dementia model expects. Columns/order here match model.feature_names_in_ exactly — do not add, remove, or reorder without re-checking feature_names_in_ on the .pkl. """
+    """
+    Build the exact DataFrame the dementia model expects.
+    Columns/order here match model.feature_names_in_ exactly — do not add,
+    remove, or reorder without re-checking feature_names_in_ on the .pkl.
+    """
     expected = [
         'Age', 'Gender', 'EducationLevel', 'BMI', 'Smoking',
         'AlcoholConsumption', 'PhysicalActivity', 'DietQuality', 'SleepQuality',
@@ -652,7 +664,13 @@ def _require_researcher(authorization: Optional[str]) -> dict:
 
 
 
-def _supabase_rest( table: str, method: str = "POST", payload=None, query: str = "", prefer: str = "return=minimal", ):
+def _supabase_rest(
+    table: str,
+    method: str = "POST",
+    payload=None,
+    query: str = "",
+    prefer: str = "return=minimal",
+):
     base_url = os.getenv("SUPABASE_URL", "").rstrip("/")
     service_key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
 
@@ -760,15 +778,6 @@ def _supabase_rest( table: str, method: str = "POST", payload=None, query: str =
 
 
 class ResearchParticipantCreate(BaseModel):
-    consent: bool
-    consent_version: str
-    consent_method: str
-    consent_language: str
-    information_sheet_reviewed: bool
-    eligibility_confirmed: bool
-    non_literate: bool = False
-    independent_witness_confirmed: bool = False
-    research_assistant_code: str
     age: Optional[int] = None
     gender: Optional[str] = None
     country: str
@@ -825,7 +834,7 @@ def auth_verify(authorization: Optional[str] = Header(default=None)):
 
 
 # Public anonymous application storage, separate from secondary research records.
-PUBLIC_ASSESSMENT_TYPES = {"stroke_predictions", "alzheimer_predictions", "nutrition_tracker", "stress_assessments"}
+PUBLIC_ASSESSMENT_TYPES = {"stroke_predictions", "alzheimer_predictions", "nutrition_tracker", "stress_assessments", "pain_assessments"}
 PUBLIC_IDENTITY_KEYS = {"name", "fullname", "patientname", "participantname", "email", "emailaddress", "phone", "phonenumber", "address", "street", "hospitalnumber", "nationalid", "passportnumber", "dateofbirth", "dob", "contactdetails", "notes", "comments", "freetext", "narrative", "customnotes", "userid", "researchid", "participantid", "sessionid", "assessmentdate", "createdat", "timestamp", "datetime", "date", "ip", "ipaddress", "latitude", "longitude", "lat", "lng", "coordinates", "gps", "exactlocation", "studysite", "districtlga", "lga"}
 
 class PublicAssessmentCreate(BaseModel):
@@ -931,7 +940,7 @@ def _protocol_collection_status() -> dict:
         "message": (
             "Research collection is enabled by backend configuration. Confirm that the configured approval and versions match the current approved documents."
             if enabled else
-            "Research data collection is not active in the live service configuration. The administrator must verify the approved ethics reference, protocol and consent versions, permissions, and explicit activation."
+            "Research data collection is disabled until ethics approval, protocol and consent versions, administrative permission, community permission, and explicit activation are configured on the backend. Synthetic model testing may continue."
         ),
     }
 
@@ -944,34 +953,26 @@ def research_protocol_status():
         "collection_enabled": status["collection_enabled"],
         "status": status["status"],
         "message": status["message"],
-        "consent_version": os.getenv("STUDY_CONSENT_VERSION", "").strip() if status["collection_enabled"] else None,
     }
 
 
 @app.post("/research/participants")
-def create_research_participant(payload: ResearchParticipantCreate):
-    """Create a pseudonymous participant registration only after protocol and consent checks pass."""
+def create_research_participant(
+    payload: ResearchParticipantCreate,
+    authorization: Optional[str] = Header(default=None),
+):
+    """Create a pseudonymous field participant ID for authenticated research staff.
+
+    Paper consent is handled outside this application under the approved study SOP.
+    The app does not collect consent forms, signatures, witness details or consent answers.
+    The server-side ethics/protocol gate remains mandatory.
+    """
     status = _protocol_collection_status()
     if not status["collection_enabled"]:
         raise HTTPException(status_code=423, detail=status["message"])
-    if not payload.consent:
-        raise HTTPException(status_code=403, detail="Documented voluntary consent is required before registration.")
-    configured_consent_version = os.getenv("STUDY_CONSENT_VERSION", "").strip()
+    researcher = _require_researcher(authorization)
+
     configured_protocol_version = os.getenv("STUDY_PROTOCOL_VERSION", "").strip()
-    if not configured_consent_version or payload.consent_version != configured_consent_version:
-        raise HTTPException(status_code=409, detail="The consent form version does not match the approved version configured by the study team.")
-    if not payload.information_sheet_reviewed or not payload.eligibility_confirmed:
-        raise HTTPException(status_code=403, detail="The approved participant information process and eligibility check must be completed first.")
-    method = payload.consent_method.strip().lower()
-    if method not in {"written_signed", "thumbprint_witnessed"}:
-        raise HTTPException(status_code=422, detail="Consent method must match the approved written-signature or witnessed-thumbprint process.")
-    if payload.non_literate and (method != "thumbprint_witnessed" or not payload.independent_witness_confirmed):
-        raise HTTPException(status_code=403, detail="For a non-literate participant, record the approved local-language explanation and independent witness confirmation before proceeding.")
-    if not payload.consent_language.strip() or len(payload.consent_language.strip()) > 60:
-        raise HTTPException(status_code=422, detail="Record the language used for the consent discussion.")
-    assistant_code = payload.research_assistant_code.strip()
-    if not assistant_code or len(assistant_code) > 80:
-        raise HTTPException(status_code=422, detail="A study research-assistant code is required.")
     country = payload.country.strip()
     if not country or len(country) > 100:
         raise HTTPException(status_code=422, detail="A valid country is required.")
@@ -991,23 +992,16 @@ def create_research_participant(payload: ResearchParticipantCreate):
         "data_json": {
             "age": payload.age,
             "gender": (payload.gender or "")[:30] or None,
-            "consent_method": method,
-            "consent_language": payload.consent_language.strip()[:60],
-            "information_sheet_reviewed": True,
-            "eligibility_confirmed": True,
-            "non_literate": bool(payload.non_literate),
-            "independent_witness_confirmed": bool(payload.independent_witness_confirmed),
-            "research_assistant_code": assistant_code,
+            "registration_source": "researcher_field_mode",
+            "registered_by": str(researcher.get("sub", "researcher"))[:120],
             "protocol_version": configured_protocol_version,
             "ethics_approval_reference": os.getenv("STUDY_ETHICS_APPROVAL_REFERENCE", "").strip()[:120],
-            "consent_document_version": configured_consent_version,
+            "paper_consent_workflow": "managed_outside_application_under_approved_protocol",
         },
-        "consent_confirmed": True,
-        "consent_version": configured_consent_version,
     }
     _supabase_rest("neurohealth_research_records", "POST", [registration], prefer="return=minimal")
     token = _make_token({"sub": research_id, "role": "participant"}, expires_seconds=43200)
-    return {"research_id": research_id, "participant_token": token, "consent_confirmed": True, "protocol_version": configured_protocol_version}
+    return {"research_id": research_id, "participant_token": token, "protocol_version": configured_protocol_version}
 
 
 def _participant_registration(research_id: str) -> dict:
@@ -1015,7 +1009,7 @@ def _participant_registration(research_id: str) -> dict:
     query = urlencode({
         "select": (
             "research_id,country,african_subregion,nigeria_geopolitical_zone,"
-            "state_province,district_lga,study_site,consent_confirmed,consent_version"
+            "state_province,district_lga,study_site"
         ),
         "research_id": f"eq.{research_id}",
         "assessment_type": "eq.participant_registration",
@@ -1031,7 +1025,10 @@ def _participant_registration(research_id: str) -> dict:
 
 
 @app.post("/research/records")
-def save_research_record( payload: ResearchRecordCreate, authorization: Optional[str] = Header(default=None), ):
+def save_research_record(
+    payload: ResearchRecordCreate,
+    authorization: Optional[str] = Header(default=None),
+):
     """Store de-identified assessments in the privacy-first research table."""
     status = _protocol_collection_status()
     if not status["collection_enabled"]:
@@ -1092,12 +1089,6 @@ def save_research_record( payload: ResearchRecordCreate, authorization: Optional
             status_code=404,
             detail="No participant registration was found for this research ID.",
         )
-    if not registration.get("consent_confirmed"):
-        raise HTTPException(
-            status_code=403,
-            detail="A consent-confirmed participant record is required.",
-        )
-
     row = {
         "research_id": research_id,
         "country": registration["country"],
@@ -1110,8 +1101,6 @@ def save_research_record( payload: ResearchRecordCreate, authorization: Optional
         "data_json": safe_payload,
         "model_name": (payload.model_name or "")[:120] or None,
         "model_version": (payload.model_version or "")[:80] or None,
-        "consent_confirmed": True,
-        "consent_version": registration.get("consent_version"),
     }
     _supabase_rest(
         "neurohealth_research_records", "POST", [row], prefer="return=minimal"
@@ -1120,7 +1109,10 @@ def save_research_record( payload: ResearchRecordCreate, authorization: Optional
 
 
 @app.get("/research/records")
-def get_research_records( authorization: Optional[str] = Header(default=None), limit: int = 500, ):
+def get_research_records(
+    authorization: Optional[str] = Header(default=None),
+    limit: int = 500,
+):
     _require_researcher(authorization)
     limit = max(1, min(int(limit), 2000))
     query = urlencode({
@@ -1196,7 +1188,10 @@ def research_participant_summary(authorization: Optional[str] = Header(default=N
 
 
 @app.get("/research/map/aggregates")
-def research_map_aggregates( layer: str = "stroke", authorization: Optional[str] = Header(default=None), ):
+def research_map_aggregates(
+    layer: str = "stroke",
+    authorization: Optional[str] = Header(default=None),
+):
     """Return grouped aggregates only; suppress groups smaller than ten records."""
     _require_researcher(authorization)
     layer = (layer or "stroke").lower().strip()
@@ -1265,7 +1260,10 @@ def research_map_aggregates( layer: str = "stroke", authorization: Optional[str]
 
 
 @app.post("/research/outcomes")
-def save_research_outcome( payload: ResearchOutcomeCreate, authorization: Optional[str] = Header(default=None), ):
+def save_research_outcome(
+    payload: ResearchOutcomeCreate,
+    authorization: Optional[str] = Header(default=None),
+):
     """Store a verified outcome in the shared privacy-first research table."""
     status = _protocol_collection_status()
     if not status["collection_enabled"]:
@@ -1288,12 +1286,6 @@ def save_research_outcome( payload: ResearchOutcomeCreate, authorization: Option
             status_code=404,
             detail="No participant registration was found for this research ID.",
         )
-    if not registration.get("consent_confirmed"):
-        raise HTTPException(
-            status_code=403,
-            detail="A consent-confirmed participant record is required.",
-        )
-
     row = {
         "research_id": research_id,
         "country": registration["country"],
@@ -1311,8 +1303,6 @@ def save_research_outcome( payload: ResearchOutcomeCreate, authorization: Option
             "label_source": (payload.label_source or "")[:100] or None,
             "verified_by_code": (payload.verified_by_code or "")[:80] or None,
         },
-        "consent_confirmed": True,
-        "consent_version": registration.get("consent_version"),
     }
     _supabase_rest(
         "neurohealth_research_records", "POST", [row], prefer="return=minimal"
