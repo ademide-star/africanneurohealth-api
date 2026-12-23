@@ -1155,8 +1155,16 @@ def _record_geography(row: dict, source_table: str) -> dict:
     )
     basis = "recorded_fields"
 
-    state_key = province.removesuffix(" State").strip() if province else ""
-    known_zone = NIGERIA_STATE_TO_ZONE.get(state_key)
+    state_text = province.strip() if province else ""
+    if state_text.casefold().endswith(" state"):
+        state_text = state_text[:-6].strip()
+    canonical_state = next(
+        (state_name for state_name in NIGERIA_STATE_TO_ZONE if state_name.casefold() == state_text.casefold()),
+        ""
+    )
+    if canonical_state:
+        province = canonical_state
+    known_zone = NIGERIA_STATE_TO_ZONE.get(canonical_state)
     if not country and known_zone:
         country = "Nigeria"
         basis = "country_inferred_from_nigerian_state"
