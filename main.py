@@ -1115,6 +1115,78 @@ def _row_value(row: dict, *keys):
     return ""
 
 
+def _geography_value(row: dict, *keys) -> str:
+    """Read geographic fields across legacy CSV headers and nested assessment payloads."""
+    wanted = {
+        "".join(ch for ch in str(key).casefold() if ch.isalnum())
+        for key in keys
+    }
+    containers = [row]
+    for nested_key in ("data_json", "raw_inputs", "assessment_data", "response_data", "responses", "metadata"):
+        nested = row.get(nested_key) if isinstance(row, dict) else None
+        if isinstance(nested, dict):
+            containers.append(nested)
+
+    for container in containers:
+        for field, value in container.items():
+            normalized_field = "".join(ch for ch in str(field).casefold() if ch.isalnum())
+            if normalized_field in wanted and value is not None and not isinstance(value, (dict, list)):
+                text_value = str(value).strip()
+                if text_value:
+                    return text_value
+    return ""
+
+
+def _record_geography(row: dict, source_table: str) -> dict:
+    """Resolve only recorded geography or a documented dataset-level study location."""
+    country = _geography_value(
+        row, "country", "country_name", "country_of_residence", "country_of_origin",
+        "respondent_country", "participant_country", "nation"
+    )
+    province = _geography_value(
+        row, "state_province", "province", "province_option", "state", "state_name",
+        "state_of_residence", "respondent_state", "participant_state", "location_state"
+    )
+    subregion = _geography_value(
+        row, "african_subregion", "subregion", "africa_region", "african_region", "region"
+    )
+    zone = _geography_value(
+        row, "nigeria_geopolitical_zone", "geopolitical_zone", "geopolitical_zone_name", "zone"
+    )
+    basis = "recorded_fields"
+
+    state_key = province.removesuffix(" State").strip() if province else ""
+    known_zone = NIGERIA_STATE_TO_ZONE.get(state_key)
+    if not country and known_zone:
+        country = "Nigeria"
+        basis = "country_inferred_from_nigerian_state"
+    if country.casefold() == "nigeria" and not zone and known_zone:
+        zone = known_zone
+
+    # The ANHRL survey is explicitly described in the project as the 4,000-record
+    # Ogun State cohort. Use this source-level location only when a row has no
+    # conflicting recorded country/state. Do not apply it to other legacy tables.
+    if source_table == "anhrl_survey_data":
+        if not country:
+            country = "Nigeria"
+            basis = "documented_dataset_site"
+        if country.casefold() == "nigeria" and not province:
+            province = "Ogun"
+            basis = "documented_dataset_site"
+        if country.casefold() == "nigeria" and province.casefold() == "ogun" and not zone:
+            zone = "South West"
+        if country.casefold() == "nigeria" and not subregion:
+            subregion = "West Africa"
+
+    return {
+        "country": country,
+        "province": province,
+        "subregion": subregion,
+        "zone": zone,
+        "basis": basis,
+    }
+
+
 @app.get("/public/neuromap/aggregates")
 def public_neuromap_aggregates(layer: str = "all"):
     """Return privacy-protected aggregates from ANHRL cohort and legacy data tables."""
@@ -1162,24 +1234,25 @@ def public_neuromap_aggregates(layer: str = "all"):
                 continue
             if layer == "pain" and table_layer == "research" and record_type != "pain_stroke_study":
                 continue
-            country = _row_value(row, "country", "country_name")
+            geography = _record_geography(row, table)
+            country = geography["country"]
             if not country:
                 continue
-            province = _row_value(row, "state_province", "province", "province_option", "state", "state_name")
-            subregion = _row_value(row, "african_subregion", "subregion", "region")
-            zone = _row_value(row, "nigeria_geopolitical_zone", "geopolitical_zone", "zone")
-            if country.casefold() == "nigeria" and not zone and province:
-                zone = NIGERIA_STATE_TO_ZONE.get(province.replace(" State", "").strip(), "")
+            province = geography["province"]
+            subregion = geography["subregion"]
+            zone = geography["zone"]
             area = province if country.casefold() == "nigeria" and province else country
             key = (country, area)
             group = grouped.setdefault(key, {
                 "country":country,"province":province or None,"region":subregion or None,
                 "geopolitical_zone":zone or None,"area":area,"records":0,
-                "high_risk_records":0,"record_types":set(),"sources":set()
+                "high_risk_records":0,"record_types":set(),"sources":set(),
+                "geography_basis":set()
             })
             group["records"] += 1
             group["record_types"].add(record_type)
             group["sources"].add(table)
+            group["geography_basis"].add(geography["basis"])
             data = row.get("data_json") or row.get("raw_inputs") or {}
             if not isinstance(data, dict):
                 data = {}
@@ -1197,7 +1270,8 @@ def public_neuromap_aggregates(layer: str = "all"):
             "geopolitical_zone":group["geopolitical_zone"],"area":group["area"],"n":n,
             "records_n":n,
             "high_risk_pct":round(100*group["high_risk_records"]/n,1) if layer in {"stroke","dementia"} else None,
-            "record_types":sorted(group["record_types"]),"sources":sorted(group["sources"])
+            "record_types":sorted(group["record_types"]),"sources":sorted(group["sources"]),
+            "geography_basis":sorted(group["geography_basis"])
         })
     return {"aggregates":aggregates,"min_group_size":10,"source":"ANHRL research and legacy datasets",
             "source_counts":source_counts,"source_errors":sorted(ANHRL_SOURCE_ERRORS.keys()),"layer":layer,
@@ -1213,6 +1287,9 @@ def public_neuromap_summary():
     countries = set()
     mapped_records = 0
     unmapped_records = 0
+    mapped_by_source = {}
+    geography_basis_by_source = {}
+
     for table in ["neurohealth_research_records", *LEGACY_ANHRL_TABLES.keys()]:
         rows = _legacy_table_rows(table)
         # Registration rows and verified outcomes are tracked separately from assessments.
@@ -1220,20 +1297,40 @@ def public_neuromap_summary():
             assessment_rows = [r for r in rows if r.get("assessment_type") not in {"participant_registration", "verified_outcome"}]
         else:
             assessment_rows = rows
+
+        source_mapped = 0
+        source_basis = {}
         for row in assessment_rows:
-            country = _row_value(row, "country", "country_name")
+            geography = _record_geography(row, table)
+            country = geography["country"]
             if country:
                 countries.add(country)
                 mapped_records += 1
+                source_mapped += 1
+                source_basis[geography["basis"]] = source_basis.get(geography["basis"], 0) + 1
             else:
                 unmapped_records += 1
+
         counts[table] = len(assessment_rows)
+        mapped_by_source[table] = source_mapped
+        geography_basis_by_source[table] = source_basis
         total += counts[table]
+
     coverage = round(100 * mapped_records / total, 1) if total else 0
-    return {"anhrl_records_total":total,"records_by_source":counts,"countries_represented":len(countries),
-            "records_with_geography":mapped_records,"records_without_geography":unmapped_records,"geographic_coverage_pct":coverage,
-            "sources_available":len(counts)-len(ANHRL_SOURCE_ERRORS),"sources_unavailable":sorted(ANHRL_SOURCE_ERRORS.keys()),
-            "note":"Live row counts from ANHRL research and legacy assessment tables. A participant may contribute more than one record. Records without country/location fields are counted but cannot be plotted."}
+    return {
+        "anhrl_records_total": total,
+        "records_by_source": counts,
+        "countries_represented": len(countries),
+        "records_with_geography": mapped_records,
+        "records_without_geography": unmapped_records,
+        "geographic_coverage_pct": coverage,
+        "records_mapped_by_source": mapped_by_source,
+        "geography_basis_by_source": geography_basis_by_source,
+        "sources_available": len(counts) - len(ANHRL_SOURCE_ERRORS),
+        "sources_unavailable": sorted(ANHRL_SOURCE_ERRORS.keys()),
+        "source_error_status": dict(ANHRL_SOURCE_ERRORS),
+        "note": "Live aggregate row counts from ANHRL research and legacy assessment tables. The Ogun State ANHRL survey source uses its documented study-site location only when row-level geography is absent. A participant may contribute more than one record; counts are not unique participant counts or disease-prevalence estimates."
+    }
 
 def _protocol_collection_status() -> dict:
     """Fail closed unless study approval and protocol configuration are explicitly verified."""
