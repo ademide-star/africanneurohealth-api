@@ -21,6 +21,8 @@ import hmac
 import hashlib
 import base64
 import secrets
+import smtplib
+from email.message import EmailMessage
 import urllib.request
 import urllib.error
 from urllib.parse import urlencode, urlparse
@@ -31,8 +33,8 @@ logger = logging.getLogger(__name__)
 
 app = FastAPI(
     title="African NeuroHealth Intelligence API",
-    description="Stroke and Dementia risk prediction using trained ML models",
-    version="2.1.0"
+    description="African NeuroHealth risk screening, ANHRL research data and secure researcher access",
+    version="2.2.0"
 )
 
 # ── CORS — allow your Vercel site and HF space ──
@@ -596,7 +598,7 @@ def _dementia_recommendations(d: DementiaInput, level: str) -> list:
 # PRIVACY-FIRST RESEARCH DATA + SERVER-SIDE AUTHENTICATION
 # Required Render environment variables:
 # SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, AUTH_SECRET,
-# RESEARCHER_PASSWORD, ADMIN_PASSWORD
+# ADMIN_PASSWORD (researchers use individually approved database accounts)
 # Never put the service-role key or access passwords in the HTML.
 # ═══════════════════════════════════════════════════════════════════════
 
@@ -624,7 +626,7 @@ def _auth_secret() -> bytes:
 
 def _make_token(claims: dict, expires_seconds: int = 43200) -> str:
     now = int(time.time())
-    payload = {**claims, "iat": now, "exp": now + expires_seconds}
+    payload = {**claims, "ver": 2, "iat": now, "exp": now + expires_seconds}
     encoded = _b64url(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
     signature = _b64url(hmac.new(_auth_secret(), encoded.encode("ascii"), hashlib.sha256).digest())
     return encoded + "." + signature
@@ -642,6 +644,8 @@ def _read_token(token: str) -> dict:
             raise ValueError("expired")
         if claims.get("role") not in {"participant", "researcher", "admin"}:
             raise ValueError("bad role")
+        if claims.get("ver") != 2:
+            raise ValueError("obsolete session version")
         return claims
     except HTTPException:
         raise
@@ -659,7 +663,76 @@ def _require_researcher(authorization: Optional[str]) -> dict:
     claims = _claims_from_request(authorization)
     if claims.get("role") not in {"researcher", "admin"}:
         raise HTTPException(status_code=403, detail="Researcher or administrator access required.")
+    if claims.get("role") == "researcher" and claims.get("must_change_password"):
+        raise HTTPException(status_code=403, detail="Change your temporary password before using the researcher portal.")
     return claims
+
+
+def _require_admin(authorization: Optional[str]) -> dict:
+    claims = _claims_from_request(authorization)
+    if claims.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="Administrator access required.")
+    return claims
+
+
+def _hash_password(password: str, salt: Optional[bytes] = None) -> str:
+    salt = salt or secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 310000)
+    return "pbkdf2_sha256$310000$" + _b64url(salt) + "$" + _b64url(digest)
+
+
+def _verify_password(password: str, encoded: str) -> bool:
+    try:
+        algorithm, rounds, salt_text, digest_text = encoded.split("$", 3)
+        if algorithm != "pbkdf2_sha256":
+            return False
+        salt = base64.urlsafe_b64decode(salt_text + "=" * (-len(salt_text) % 4))
+        expected = base64.urlsafe_b64decode(digest_text + "=" * (-len(digest_text) % 4))
+        actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, int(rounds))
+        return hmac.compare_digest(actual, expected)
+    except Exception:
+        return False
+
+
+def _send_anhrl_email(to_email: str, subject: str, body: str) -> bool:
+    """Send mail through a configured SMTP account; never log credentials or message bodies."""
+    host = os.getenv("SMTP_HOST", "smtp.gmail.com").strip()
+    port = int(os.getenv("SMTP_PORT", "465"))
+    username = os.getenv("SMTP_USER", "").strip()
+    app_password = os.getenv("SMTP_APP_PASSWORD", "").strip()
+    sender = os.getenv("SMTP_FROM", username).strip()
+    if not (username and app_password and sender):
+        logger.warning("ANHRL email not sent: SMTP environment variables are not configured.")
+        return False
+    message = EmailMessage()
+    message["From"] = sender
+    message["To"] = to_email
+    message["Subject"] = subject
+    message.set_content(body)
+    try:
+        with smtplib.SMTP_SSL(host, port, timeout=20) as server:
+            server.login(username, app_password)
+            server.send_message(message)
+        return True
+    except Exception as exc:
+        logger.error("ANHRL email delivery failed: %s", type(exc).__name__)
+        return False
+
+
+def _fetch_all_supabase_rows(table: str, select: str, filters: str = "", page_size: int = 1000, max_rows: int = 100000) -> list:
+    """Page through PostgREST results so Supabase's row cap does not silently truncate totals."""
+    rows, offset = [], 0
+    while offset < max_rows:
+        parts = [f"select={select}"]
+        if filters:
+            parts.append(filters.lstrip("&"))
+        parts.extend([f"limit={page_size}", f"offset={offset}"])
+        page = _supabase_rest(table, "GET", query="&".join(parts), prefer="return=representation") or []
+        rows.extend(page)
+        if len(page) < page_size:
+            break
+        offset += page_size
+    return rows
 
 
 
@@ -809,22 +882,131 @@ class LoginRequest(BaseModel):
     role: str = "researcher"
 
 
+class ResearcherAccessRequest(BaseModel):
+    full_name: str
+    email: str
+    institution: str
+    requested_role: str = "Researcher"
+    research_purpose: str
+    agreement_accepted: bool
+    typed_signature: str
+
+
+class AccessDecision(BaseModel):
+    decision_note: Optional[str] = None
+
+
+class ChangePasswordRequest(BaseModel):
+    new_password: str
+
+
+@app.post("/auth/request-access")
+def request_researcher_access(payload: ResearcherAccessRequest):
+    full_name = payload.full_name.strip()[:160]
+    email = payload.email.strip().lower()[:254]
+    institution = payload.institution.strip()[:180]
+    purpose = payload.research_purpose.strip()[:2000]
+    signature = payload.typed_signature.strip()[:160]
+    if not full_name or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+        raise HTTPException(status_code=422, detail="Enter your full name and a valid institutional email address.")
+    if not institution or len(purpose) < 20:
+        raise HTTPException(status_code=422, detail="Institution and a clear research purpose are required.")
+    if not payload.agreement_accepted or signature.casefold() != full_name.casefold():
+        raise HTTPException(status_code=422, detail="Read and accept the researcher agreement, then type your full name as your signature.")
+    exists = _supabase_rest("neurohealth_researcher_accounts", "GET", query=urlencode({"select":"email","email":f"eq.{email}","limit":"1"}), prefer="return=representation") or []
+    if exists:
+        raise HTTPException(status_code=409, detail="An approved researcher account already exists for this email. Use the researcher login or contact ANHRL for account assistance.")
+    pending = _supabase_rest("neurohealth_access_requests", "GET", query=urlencode({"select":"id,status","email":f"eq.{email}","status":"eq.pending","limit":"1"}), prefer="return=representation") or []
+    if pending:
+        raise HTTPException(status_code=409, detail="An access application for this email is already awaiting review.")
+    request_id = str(uuid.uuid4())
+    row = {"id":request_id,"full_name":full_name,"email":email,"institution":institution,"requested_role":payload.requested_role.strip()[:80] or "Researcher","research_purpose":purpose,"agreement_accepted":True,"agreement_version":"ANHRL-Researcher-Access-v1","typed_signature":signature,"status":"pending"}
+    _supabase_rest("neurohealth_access_requests", "POST", [row], prefer="return=minimal")
+    admin_email = os.getenv("ANHRL_ACCESS_EMAIL", "africanneurohealth@gmail.com").strip()
+    admin_sent = _send_anhrl_email(admin_email, "New ANHRL researcher access application", f"A new researcher access application is awaiting review.\n\nName: {full_name}\nEmail: {email}\nInstitution: {institution}\nRequested role: {row['requested_role']}\nPurpose: {purpose}\nApplication ID: {request_id}\n\nSign in to the ANHRL Admin Portal to approve or reject this request.")
+    applicant_sent = _send_anhrl_email(email, "ANHRL researcher access application received", "Your ANHRL researcher portal application has been received and is pending administrative review. Portal access is not active until ANHRL approves the application and issues individual credentials.")
+    return {"submitted":True,"status":"pending","application_id":request_id,"admin_email_notification_sent":admin_sent,"applicant_confirmation_sent":applicant_sent,"message":"Your application has been recorded and is awaiting ANHRL approval."}
+
+
 @app.post("/auth/login")
 def auth_login(payload: LoginRequest):
     requested_role = payload.role.lower().strip()
-    username = payload.username.strip()[:120]
+    username = payload.username.strip()[:254]
     password = payload.password
     if requested_role not in {"researcher", "admin"}:
         raise HTTPException(status_code=400, detail="Unsupported account role.")
-    env_name = "ADMIN_PASSWORD" if requested_role == "admin" else "RESEARCHER_PASSWORD"
-    expected = os.getenv(env_name, "")
-    if len(expected) < 12:
-        raise HTTPException(status_code=503, detail=f"{env_name} is not configured securely on the backend.")
-    if not username or not hmac.compare_digest(password, expected):
-        raise HTTPException(status_code=401, detail="Invalid credentials.")
-    claims = {"sub": username, "role": requested_role}
+    if requested_role == "admin":
+        expected = os.getenv("ADMIN_PASSWORD", "")
+        if len(expected) < 12:
+            raise HTTPException(status_code=503, detail="ADMIN_PASSWORD is not configured securely on the backend.")
+        if not username or not hmac.compare_digest(password, expected):
+            raise HTTPException(status_code=401, detail="Invalid administrator credentials.")
+        claims = {"sub": username, "role": "admin"}
+    else:
+        email = username.lower()
+        rows = _supabase_rest("neurohealth_researcher_accounts", "GET", query=urlencode({"select":"id,email,full_name,password_hash,is_active,must_change_password","email":f"eq.{email}","limit":"1"}), prefer="return=representation") or []
+        if not rows or not rows[0].get("is_active") or not _verify_password(password, rows[0].get("password_hash", "")):
+            raise HTTPException(status_code=401, detail="Invalid researcher credentials. Access is available only to individually approved accounts.")
+        account = rows[0]
+        claims = {"sub": email, "role": "researcher", "account_id": account.get("id"), "must_change_password": bool(account.get("must_change_password", False))}
+        username = email
     token = _make_token(claims, expires_seconds=28800)
-    return {"access_token": token, "token_type": "bearer", "role": requested_role, "expires_in": 28800}
+    return {"access_token": token, "token_type": "bearer", "role": requested_role, "username": username, "must_change_password": bool(claims.get("must_change_password", False)), "expires_in": 28800}
+
+
+@app.post("/auth/change-password")
+def change_researcher_password(payload: ChangePasswordRequest, authorization: Optional[str] = Header(default=None)):
+    claims = _claims_from_request(authorization)
+    if claims.get("role") != "researcher" or not claims.get("must_change_password"):
+        raise HTTPException(status_code=403, detail="A first-login password change is not pending for this account.")
+    new_password = payload.new_password
+    if len(new_password) < 12 or len(new_password) > 200:
+        raise HTTPException(status_code=422, detail="Choose a password between 12 and 200 characters.")
+    email = str(claims.get("sub", "")).lower()
+    _supabase_rest("neurohealth_researcher_accounts", "PATCH", {"password_hash":_hash_password(new_password),"must_change_password":False}, query=urlencode({"email":f"eq.{email}"}), prefer="return=minimal")
+    token = _make_token({"sub":email,"role":"researcher","account_id":claims.get("account_id"),"must_change_password":False}, expires_seconds=28800)
+    return {"access_token":token,"role":"researcher","username":email,"must_change_password":False,"expires_in":28800}
+
+
+@app.get("/admin/access-requests")
+def admin_access_requests(authorization: Optional[str] = Header(default=None), status: str = "pending"):
+    _require_admin(authorization)
+    safe_status = status if status in {"pending", "approved", "rejected"} else "pending"
+    rows = _supabase_rest("neurohealth_access_requests", "GET", query=urlencode({"select":"id,full_name,email,institution,requested_role,research_purpose,agreement_accepted,agreement_version,typed_signature,status,created_at","status":f"eq.{safe_status}","order":"created_at.desc","limit":"200"}), prefer="return=representation") or []
+    return {"requests":rows,"count":len(rows)}
+
+
+@app.post("/admin/access-requests/{request_id}/approve")
+def approve_researcher_access(request_id: str, payload: AccessDecision = AccessDecision(), authorization: Optional[str] = Header(default=None)):
+    admin = _require_admin(authorization)
+    rows = _supabase_rest("neurohealth_access_requests", "GET", query=urlencode({"select":"id,full_name,email,institution,requested_role,status","id":f"eq.{request_id}","limit":"1"}), prefer="return=representation") or []
+    if not rows or rows[0].get("status") != "pending":
+        raise HTTPException(status_code=404, detail="Pending access application not found.")
+    request = rows[0]
+    existing = _supabase_rest("neurohealth_researcher_accounts", "GET", query=urlencode({"select":"id","email":f"eq.{request['email']}","limit":"1"}), prefer="return=representation") or []
+    if existing:
+        raise HTTPException(status_code=409, detail="A researcher account already exists for this email.")
+    temporary_password = secrets.token_urlsafe(18)
+    account = {"id":str(uuid.uuid4()),"full_name":request["full_name"],"email":request["email"],"institution":request["institution"],"account_role":"researcher","password_hash":_hash_password(temporary_password),"must_change_password":True,"is_active":True,"approved_by":str(admin.get("sub","admin"))}
+    _supabase_rest("neurohealth_researcher_accounts", "POST", [account], prefer="return=minimal")
+    sent = _send_anhrl_email(request["email"], "Your ANHRL researcher portal access is approved", f"Dear {request['full_name']},\n\nYour ANHRL researcher portal application has been approved.\n\nLogin email: {request['email']}\nTemporary password: {temporary_password}\n\nYou will be required to create your own password at first login. Please keep these credentials confidential. The researcher portal is restricted to approved research activities and the signed ANHRL data-use agreement.\n\nANHRL Administration")
+    if not sent:
+        _supabase_rest("neurohealth_researcher_accounts", "DELETE", query=urlencode({"email":f"eq.{request['email']}"}), prefer="return=minimal")
+        raise HTTPException(status_code=503, detail="The researcher account was not activated because the credentials email could not be delivered. Configure SMTP and try approval again.")
+    _supabase_rest("neurohealth_access_requests", "PATCH", {"status":"approved","reviewed_by":str(admin.get("sub","admin")),"reviewed_at":datetime.now(timezone.utc).isoformat(),"decision_note":(payload.decision_note or "")[:1000]}, query=urlencode({"id":f"eq.{request_id}"}), prefer="return=minimal")
+    return {"approved":True,"email_sent":True,"message":"Researcher account created and temporary credentials emailed. The researcher must set a new password at first login."}
+
+
+@app.post("/admin/access-requests/{request_id}/reject")
+def reject_researcher_access(request_id: str, payload: AccessDecision = AccessDecision(), authorization: Optional[str] = Header(default=None)):
+    admin = _require_admin(authorization)
+    rows = _supabase_rest("neurohealth_access_requests", "GET", query=urlencode({"select":"id,full_name,email,status","id":f"eq.{request_id}","limit":"1"}), prefer="return=representation") or []
+    if not rows or rows[0].get("status") != "pending":
+        raise HTTPException(status_code=404, detail="Pending access application not found.")
+    request = rows[0]
+    _supabase_rest("neurohealth_access_requests", "PATCH", {"status":"rejected","reviewed_by":str(admin.get("sub","admin")),"reviewed_at":datetime.now(timezone.utc).isoformat(),"decision_note":(payload.decision_note or "")[:1000]}, query=urlencode({"id":f"eq.{request_id}"}), prefer="return=minimal")
+    sent = _send_anhrl_email(request["email"], "Update on your ANHRL researcher access application", f"Dear {request['full_name']},\n\nThank you for your interest in the ANHRL research portal. Your application has not been approved at this time. You may contact africanneurohealth@gmail.com for clarification.\n\nANHRL Administration")
+    return {"rejected":True,"email_sent":sent}
 
 
 @app.get("/auth/verify")
@@ -890,36 +1072,168 @@ def save_public_assessment(payload: PublicAssessmentCreate):
     _supabase_rest("neurohealth_public_assessments", "POST", [row], prefer="return=minimal")
     return {"saved": True, "record_type": record_type, "identity_fields_stored": False}
 
+NIGERIA_STATE_TO_ZONE = {
+    "Benue":"North Central","Kogi":"North Central","Kwara":"North Central","Nasarawa":"North Central","Niger":"North Central","Plateau":"North Central","FCT":"North Central","FCT (Abuja)":"North Central",
+    "Adamawa":"North East","Bauchi":"North East","Borno":"North East","Gombe":"North East","Taraba":"North East","Yobe":"North East",
+    "Jigawa":"North West","Kaduna":"North West","Kano":"North West","Katsina":"North West","Kebbi":"North West","Sokoto":"North West","Zamfara":"North West",
+    "Abia":"South East","Anambra":"South East","Ebonyi":"South East","Enugu":"South East","Imo":"South East",
+    "Akwa Ibom":"South South","Bayelsa":"South South","Cross River":"South South","Delta":"South South","Edo":"South South","Rivers":"South South",
+    "Ekiti":"South West","Lagos":"South West","Ogun":"South West","Ondo":"South West","Osun":"South West","Oyo":"South West"
+}
+
+LEGACY_ANHRL_TABLES = {
+    "stroke_predictions": "stroke",
+    "alzheimer_predictions": "dementia",
+    "nutrition_tracker": "nutrition",
+    "stress_assessments": "stress",
+    "pain_stroke_study": "pain",
+    "anhrl_survey_data": "all",
+}
+
+
+ANHRL_SOURCE_ERRORS = {}
+
+
+def _legacy_table_rows(table: str) -> list:
+    try:
+        rows = _fetch_all_supabase_rows(table, "*", page_size=1000, max_rows=100000)
+        ANHRL_SOURCE_ERRORS.pop(table, None)
+        return rows
+    except HTTPException as exc:
+        # A table not yet created or not readable in this Supabase project is
+        # skipped and reported explicitly instead of looking like a true zero.
+        ANHRL_SOURCE_ERRORS[table] = exc.status_code
+        logger.warning("ANHRL aggregate source unavailable: table=%s status=%s", table, exc.status_code)
+        return []
+
+
+def _row_value(row: dict, *keys):
+    for key in keys:
+        value = row.get(key)
+        if value is not None and str(value).strip():
+            return str(value).strip()
+    return ""
+
+
 @app.get("/public/neuromap/aggregates")
-def public_neuromap_aggregates(layer: str = "stroke"):
-    """Return coarse public aggregates only; never return individual records."""
-    layer = (layer or "stroke").strip().lower()
-    allowed_types = {"stroke": {"stroke_predictions"}, "dementia": {"alzheimer_predictions"}, }
-    if layer not in allowed_types:
-        return {"aggregates": [], "min_group_size": 10, "note": "No eligible dataset is configured for this layer."}
-    query = urlencode({"select": "country,state_province,nigeria_geopolitical_zone,assessment_type,data_json", "assessment_type": "in.({})".format(",".join(sorted(allowed_types[layer]))), "limit": "10000", "order": "created_at.desc"})
-    rows = _supabase_rest("neurohealth_public_assessments", "GET", query=query, prefer="return=representation") or []
-    grouped = {}
-    for record in rows:
-        country = str(record.get("country") or "").strip()
-        province = str(record.get("state_province") or "").strip()
-        area = province if country == "Nigeria" and province else country
-        if not country or not area:
+def public_neuromap_aggregates(layer: str = "all"):
+    """Return privacy-protected aggregates from ANHRL cohort and legacy data tables."""
+    layer = (layer or "all").strip().lower()
+    allowed_layers = {"all", "stroke", "dementia", "nutrition", "stress", "pain"}
+    if layer not in allowed_layers:
+        raise HTTPException(status_code=400, detail="Unsupported NeuroMap data layer.")
+
+    ANHRL_SOURCE_ERRORS.clear()
+    sources = []
+    # New pseudonymous research cohort: geography is carried with each research record.
+    try:
+        research_rows = _fetch_all_supabase_rows(
+            "neurohealth_research_records",
+            "research_id,country,african_subregion,nigeria_geopolitical_zone,state_province,assessment_type,data_json",
+            "assessment_type=not.in.(participant_registration,verified_outcome)",
+        )
+        sources.append(("neurohealth_research_records", "research", research_rows))
+    except HTTPException as exc:
+        ANHRL_SOURCE_ERRORS["neurohealth_research_records"] = exc.status_code
+        logger.warning("ANHRL research cohort map source unavailable: status=%s", exc.status_code)
+
+    for table, table_layer in LEGACY_ANHRL_TABLES.items():
+        if layer != "all" and table_layer != layer:
             continue
-        key = (country, area, record.get("assessment_type"))
-        group = grouped.setdefault(key, {"country": country, "province": (province or None) if country == "Nigeria" else None, "geopolitical_zone": record.get("nigeria_geopolitical_zone"), "area": area, "record_type": record.get("assessment_type"), "n": 0, "high_risk_n": 0})
-        group["n"] += 1
-        data = record.get("data_json") or {}
-        if isinstance(data, dict) and str(data.get("risk_level") or data.get("risk_category") or ((data.get("model_response") or {}).get("risk_level", ""))).upper() == "HIGH":
-            group["high_risk_n"] += 1
+        rows = _legacy_table_rows(table)
+        if rows:
+            sources.append((table, table_layer, rows))
+
+    grouped = {}
+    source_counts = {}
+    for table, table_layer, rows in sources:
+        source_counts[table] = len(rows)
+        for row in rows:
+            record_type = str(row.get("assessment_type") or table)
+            if layer != "all" and table_layer not in {layer, "research"}:
+                continue
+            if layer == "stroke" and table_layer == "research" and record_type != "stroke_predictions":
+                continue
+            if layer == "dementia" and table_layer == "research" and record_type != "alzheimer_predictions":
+                continue
+            if layer == "nutrition" and table_layer == "research" and record_type != "nutrition_tracker":
+                continue
+            if layer == "stress" and table_layer == "research" and record_type != "stress_assessments":
+                continue
+            if layer == "pain" and table_layer == "research" and record_type != "pain_stroke_study":
+                continue
+            country = _row_value(row, "country", "country_name")
+            if not country:
+                continue
+            province = _row_value(row, "state_province", "province", "province_option", "state", "state_name")
+            subregion = _row_value(row, "african_subregion", "subregion", "region")
+            zone = _row_value(row, "nigeria_geopolitical_zone", "geopolitical_zone", "zone")
+            if country.casefold() == "nigeria" and not zone and province:
+                zone = NIGERIA_STATE_TO_ZONE.get(province.replace(" State", "").strip(), "")
+            area = province if country.casefold() == "nigeria" and province else country
+            key = (country, area)
+            group = grouped.setdefault(key, {
+                "country":country,"province":province or None,"region":subregion or None,
+                "geopolitical_zone":zone or None,"area":area,"records":0,
+                "high_risk_records":0,"record_types":set(),"sources":set()
+            })
+            group["records"] += 1
+            group["record_types"].add(record_type)
+            group["sources"].add(table)
+            data = row.get("data_json") or row.get("raw_inputs") or {}
+            if not isinstance(data, dict):
+                data = {}
+            risk = _row_value(row, "risk_level", "risk_category") or str(data.get("risk_level") or data.get("risk_category") or ((data.get("model_response") or {}).get("risk_level", "")))
+            if risk.upper() == "HIGH":
+                group["high_risk_records"] += 1
+
     aggregates = []
     for group in grouped.values():
-        if group["n"] < 10:
+        n = group["records"]
+        if n < 10:
             continue
-        group["high_risk_pct"] = round(100 * group["high_risk_n"] / group["n"], 1)
-        group.pop("high_risk_n", None)
-        aggregates.append(group)
-    return {"aggregates": aggregates, "min_group_size": 10, "note": "Public coarse aggregates only. Groups below 10 are suppressed. These are modelled assessment results, not disease prevalence. No eligible records means no data, not low risk."}
+        aggregates.append({
+            "country":group["country"],"province":group["province"],"region":group["region"],
+            "geopolitical_zone":group["geopolitical_zone"],"area":group["area"],"n":n,
+            "records_n":n,
+            "high_risk_pct":round(100*group["high_risk_records"]/n,1) if layer in {"stroke","dementia"} else None,
+            "record_types":sorted(group["record_types"]),"sources":sorted(group["sources"])
+        })
+    return {"aggregates":aggregates,"min_group_size":10,"source":"ANHRL research and legacy datasets",
+            "source_counts":source_counts,"source_errors":sorted(ANHRL_SOURCE_ERRORS.keys()),"layer":layer,
+            "note":"Aggregated records only. Groups below 10 are suppressed. Record totals may include repeat assessments by the same participant; they are not unique participant counts or disease-prevalence estimates."}
+
+
+@app.get("/public/neuromap/summary")
+def public_neuromap_summary():
+    """Public aggregate record totals from the configured ANHRL data tables."""
+    ANHRL_SOURCE_ERRORS.clear()
+    counts = {}
+    total = 0
+    countries = set()
+    mapped_records = 0
+    unmapped_records = 0
+    for table in ["neurohealth_research_records", *LEGACY_ANHRL_TABLES.keys()]:
+        rows = _legacy_table_rows(table)
+        # Registration rows and verified outcomes are tracked separately from assessments.
+        if table == "neurohealth_research_records":
+            assessment_rows = [r for r in rows if r.get("assessment_type") not in {"participant_registration", "verified_outcome"}]
+        else:
+            assessment_rows = rows
+        for row in assessment_rows:
+            country = _row_value(row, "country", "country_name")
+            if country:
+                countries.add(country)
+                mapped_records += 1
+            else:
+                unmapped_records += 1
+        counts[table] = len(assessment_rows)
+        total += counts[table]
+    coverage = round(100 * mapped_records / total, 1) if total else 0
+    return {"anhrl_records_total":total,"records_by_source":counts,"countries_represented":len(countries),
+            "records_with_geography":mapped_records,"records_without_geography":unmapped_records,"geographic_coverage_pct":coverage,
+            "sources_available":len(counts)-len(ANHRL_SOURCE_ERRORS),"sources_unavailable":sorted(ANHRL_SOURCE_ERRORS.keys()),
+            "note":"Live row counts from ANHRL research and legacy assessment tables. A participant may contribute more than one record. Records without country/location fields are counted but cannot be plotted."}
 
 def _protocol_collection_status() -> dict:
     """Fail closed unless study approval and protocol configuration are explicitly verified."""
@@ -1146,15 +1460,11 @@ def get_research_records(
 @app.get("/research/participants/summary")
 def research_participant_summary(authorization: Optional[str] = Header(default=None)):
     _require_researcher(authorization)
-    query = urlencode({
-        "select": "research_id,assessment_type,observed_outcome_json",
-        "limit": "5000",
-        "order": "created_at.desc",
-    })
-    rows = _supabase_rest(
-        "neurohealth_research_records", "GET", query=query,
-        prefer="return=representation",
-    ) or []
+    rows = _fetch_all_supabase_rows(
+        "neurohealth_research_records",
+        "research_id,assessment_type,observed_outcome_json",
+        "order=created_at.desc",
+    )
 
     participants = {
         row.get("research_id") for row in rows
@@ -1177,13 +1487,22 @@ def research_participant_summary(authorization: Optional[str] = Header(default=N
         record_total += 1
         record_counts[assessment_type] = record_counts.get(assessment_type, 0) + 1
 
+    ANHRL_SOURCE_ERRORS.clear()
+    legacy_counts = {}
+    for table in LEGACY_ANHRL_TABLES:
+        legacy_counts[table] = len(_legacy_table_rows(table))
     return {
         "participants_returned": len(participants),
         "records_returned": record_total,
+        "total_rows_scanned": len(rows),
+        "legacy_records_by_table": legacy_counts,
+        "legacy_sources_unavailable": sorted(ANHRL_SOURCE_ERRORS.keys()),
+        "all_anhrl_records_returned": record_total + sum(legacy_counts.values()),
+        "dataset_source": "ANHRL research and legacy tables",
         "records_by_type": record_counts,
         "outcomes_returned": outcome_total,
         "outcomes_by_type": outcome_counts,
-        "note": "Counts reflect rows returned by the configured query limit.",
+        "note": "Counts include all fetched pages up to the configured safety cap; legacy rows are counted as records, not unique participants.",
     }
 
 
