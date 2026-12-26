@@ -165,3 +165,71 @@ revoke all on public.neurohealth_longitudinal_events from anon, authenticated;
 grant all on public.neurohealth_longitudinal_enrolments to service_role;
 grant all on public.neurohealth_longitudinal_visits to service_role;
 grant all on public.neurohealth_longitudinal_events to service_role;
+
+
+-- Public self-service longitudinal follow-up.
+-- This is separate from named healthcare records and the restricted ANHRL
+-- research cohort. No direct identifiers are collected by these tables.
+create table if not exists public.neurohealth_public_followup_profiles (
+    id uuid primary key default gen_random_uuid(),
+    public_code text not null unique,
+    access_token_hash text unique,
+    country text not null,
+    african_subregion text,
+    state_province text,
+    preferred_language text,
+    follow_up_status text not null default 'active'
+        check (follow_up_status in ('active', 'withdrawn')),
+    followup_consent_confirmed boolean not null default false,
+    privacy_notice_version text not null,
+    created_at timestamptz not null default now(),
+    last_visit_at date,
+    withdrawn_at timestamptz,
+    constraint public_followup_consent_check
+        check (followup_consent_confirmed = true)
+);
+
+create table if not exists public.neurohealth_public_followup_visits (
+    id uuid primary key default gen_random_uuid(),
+    visit_code text not null unique,
+    public_profile_id uuid not null
+        references public.neurohealth_public_followup_profiles(id)
+        on update cascade on delete restrict,
+    visit_number integer not null check (visit_number >= 1),
+    visit_type text not null
+        check (visit_type in ('baseline', 'follow_up')),
+    visit_date date not null,
+    assessment_type text not null
+        check (assessment_type in ('stroke', 'cognitive', 'combined')),
+    screening_data_json jsonb not null default '{}'::jsonb,
+    result_data_json jsonb not null default '{}'::jsonb,
+    instrument_name text,
+    instrument_version text,
+    model_name text,
+    model_version text,
+    submission_id uuid,
+    created_at timestamptz not null default now(),
+    constraint public_followup_visit_number_unique
+        unique (public_profile_id, visit_number),
+    constraint public_followup_submission_unique
+        unique (public_profile_id, submission_id),
+    constraint public_followup_baseline_number_check
+        check (
+            (visit_number = 1 and visit_type = 'baseline')
+            or (visit_number > 1 and visit_type = 'follow_up')
+        )
+);
+
+create index if not exists public_followup_profiles_status_idx
+    on public.neurohealth_public_followup_profiles(follow_up_status, created_at desc);
+create index if not exists public_followup_visits_profile_date_idx
+    on public.neurohealth_public_followup_visits(public_profile_id, visit_date, visit_number);
+create index if not exists public_followup_visits_assessment_idx
+    on public.neurohealth_public_followup_visits(assessment_type, visit_date desc);
+
+alter table public.neurohealth_public_followup_profiles enable row level security;
+alter table public.neurohealth_public_followup_visits enable row level security;
+revoke all on public.neurohealth_public_followup_profiles from anon, authenticated;
+revoke all on public.neurohealth_public_followup_visits from anon, authenticated;
+grant all on public.neurohealth_public_followup_profiles to service_role;
+grant all on public.neurohealth_public_followup_visits to service_role;
