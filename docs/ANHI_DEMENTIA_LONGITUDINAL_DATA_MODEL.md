@@ -465,7 +465,7 @@ A separate participant API has now been added to `main.py`. Its main routes are:
 |---|---|
 | `POST /participants/register/self` | Start self-registration and send an email verification code |
 | `POST /participants/register/self/verify` | Verify email and create a pending participant account |
-| `POST /research/participants/accounts` | Staff-assisted registration; returns a one-time activation code to the authorised researcher |
+| `POST /research/participants/accounts` | Staff-assisted registration with required duplicate-check attestation; returns a one-time activation code to the authorised researcher |
 | `POST /participants/activate` | Activate account and create the participant's Argon2id password |
 | `POST /participants/login` | Sign in using ANHI Participant ID and password |
 | `POST /participants/logout` | Revoke the current participant session |
@@ -479,7 +479,7 @@ A separate participant API has now been added to `main.py`. Its main routes are:
 | `POST /research/participants/{participant_id}/enrol-pathway` | Enrol in Stroke or Cognitive pathway after configured protocol/consent checks |
 | `POST /research/pathways/{pathway_enrolment_id}/follow-ups` | Schedule a pathway-specific follow-up |
 
-Self-registration currently uses email OTP. Staff-assisted registration supports in-person activation-code handover. A phone/SMS delivery integration has not yet been added. Staff-assisted creation and pathway enrolment are restricted to authorised researchers; pathway enrolment requires the backend research protocol gate and documented consent/follow-up permission.
+Self-registration currently uses email OTP. Staff-assisted registration supports in-person activation-code handover. Staff may provide an existing ANHI Participant ID or legacy field-mode research ID; legacy IDs are linked through `participant_source_links` rather than counted as a new person. A phone/SMS delivery integration has not yet been added. Staff-assisted creation and pathway enrolment are restricted to authorised researchers; pathway enrolment requires the backend research protocol gate and documented consent/follow-up permission.
 
 Participant passwords are Argon2id hashes. Contact email values are encrypted using AES-GCM before storage; duplicate lookup uses a keyed HMAC. Participant sessions are eight-hour signed tokens, with only a keyed hash of the token identifier stored in the database. Logout and password recovery revoke active sessions. Password reset, verification, and activation codes are one-time and expire.
 
