@@ -904,6 +904,7 @@ class ParticipantStaffRegistration(BaseModel):
     sex: Optional[str] = None
     site_id: Optional[str] = None
     existing_participant_code: Optional[str] = None
+    legacy_research_id: Optional[str] = None
     duplicate_check_completed: bool = False
     requested_pathways: list[str] = Field(default_factory=list)
 
@@ -1666,6 +1667,53 @@ def participant_staff_assisted_register(
                 "message": "This participant record already exists. Do not create another participant. Use account activation recovery or password recovery as appropriate.",
             }
         raise HTTPException(status_code=404, detail="The supplied existing ANHI Participant ID was not found.")
+    legacy_research_id = (payload.legacy_research_id or "").strip().upper()
+    legacy_registration = None
+    if legacy_research_id:
+        if not legacy_research_id.startswith("ANH-") or len(legacy_research_id) > 80:
+            raise HTTPException(status_code=422, detail="Enter a valid legacy ANHRL research ID.")
+        legacy_rows = _supabase_rest(
+            "neurohealth_research_records", "GET",
+            query=urlencode({
+                "select": "research_id",
+                "research_id": f"eq.{legacy_research_id}",
+                "assessment_type": "eq.participant_registration",
+                "limit": "1",
+            }),
+            prefer="return=representation",
+        ) or []
+        if not legacy_rows:
+            raise HTTPException(status_code=404, detail="The legacy research participant record was not found.")
+        legacy_registration = legacy_rows[0]
+        mappings = _supabase_rest(
+            "anhi_participant_source_links", "GET",
+            query=urlencode({
+                "select": "participant_id",
+                "source_dataset_code": "eq.neurohealth_research_records",
+                "source_participant_reference": f"eq.{legacy_research_id}",
+                "limit": "1",
+            }),
+            prefer="return=representation",
+        ) or []
+        if mappings:
+            mapped_participants = _supabase_rest(
+                "anhi_participants", "GET",
+                query=urlencode({"select": "participant_code,participant_id", "participant_id": f"eq.{mappings[0]['participant_id']}", "limit": "1"}),
+                prefer="return=representation",
+            ) or []
+            mapped_accounts = _supabase_rest(
+                "anhi_participant_accounts", "GET",
+                query=urlencode({"select": "account_status", "participant_id": f"eq.{mappings[0]['participant_id']}", "limit": "1"}),
+                prefer="return=representation",
+            ) or []
+            if mapped_participants:
+                return {
+                    "existing_account": True,
+                    "participant_code": mapped_participants[0]["participant_code"],
+                    "account_status": mapped_accounts[0]["account_status"] if mapped_accounts else "not_activated",
+                    "legacy_research_id_linked": True,
+                    "message": "This legacy participant has already been linked to an ANHI account. Do not create another participant.",
+                }
     if payload.age is not None and not 1 <= payload.age <= 120:
         raise HTTPException(status_code=422, detail="Age must be between 1 and 120.")
     pathways = sorted(set(str(x).strip().lower() for x in payload.requested_pathways))
@@ -1694,9 +1742,23 @@ def participant_staff_assisted_register(
             participant, "staff_assisted", str(researcher.get("sub", "researcher"))[:120],
             "site_worker_verified", "verified", activation_code,
         )
+        if legacy_registration:
+            _supabase_rest(
+                "anhi_participant_source_links", "POST",
+                [{
+                    "participant_id": participant["participant_id"],
+                    "source_dataset_code": "neurohealth_research_records",
+                    "source_participant_reference": legacy_research_id,
+                    "source_cohort_reference": "legacy_participant_registration",
+                    "mapping_status": "verified",
+                    "verified_by_staff_code": str(researcher.get("sub", "researcher"))[:120],
+                    "verified_at": _participant_now(),
+                }],
+                prefer="return=minimal",
+            )
         _participant_event(
             account["account_id"], "activation_sent", "researcher",
-            {"delivery_method": "secure_in_person_handover", "requested_pathways": pathways, "duplicate_check_completed": True},
+            {"delivery_method": "secure_in_person_handover", "requested_pathways": pathways, "duplicate_check_completed": True, "legacy_record_linked": bool(legacy_registration)},
         )
     except Exception:
         _supabase_rest(
