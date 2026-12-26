@@ -111,6 +111,9 @@ create index if not exists neurohealth_longitudinal_enrolments_country_idx
     on public.neurohealth_longitudinal_enrolments(country, state_province);
 create index if not exists neurohealth_longitudinal_visits_participant_date_idx
     on public.neurohealth_longitudinal_visits(research_id, visit_date, created_at);
+create unique index if not exists neurohealth_longitudinal_one_baseline_per_participant_idx
+    on public.neurohealth_longitudinal_visits(research_id)
+    where visit_type = 'baseline' and visit_status in ('completed', 'partial');
 create index if not exists neurohealth_longitudinal_visits_due_idx
     on public.neurohealth_longitudinal_visits(next_followup_due_date)
     where next_followup_due_date is not null;
@@ -128,12 +131,17 @@ security invoker
 set search_path = public
 as $$
 begin
-    if new.next_followup_due_date is not null then
-        update public.neurohealth_longitudinal_enrolments
-        set next_followup_due_date = new.next_followup_due_date,
-            updated_at = now()
-        where research_id = new.research_id;
-    end if;
+    update public.neurohealth_longitudinal_enrolments e
+    set next_followup_due_date = (
+            select v.next_followup_due_date
+            from public.neurohealth_longitudinal_visits v
+            where v.research_id = new.research_id
+              and v.next_followup_due_date is not null
+            order by v.visit_date desc, v.created_at desc
+            limit 1
+        ),
+        updated_at = now()
+    where e.research_id = new.research_id;
     return new;
 end;
 $$;
