@@ -199,8 +199,32 @@ create table if not exists public.neurohealth_public_followup_visits (
     visit_type text not null
         check (visit_type in ('baseline', 'follow_up')),
     visit_date date not null,
+    modules_completed text[] not null default '{}',
+    created_at timestamptz not null default now(),
+    constraint public_followup_visit_number_unique
+        unique (public_profile_id, visit_number),
+    constraint public_followup_visit_baseline_number_check
+        check (
+            (visit_number = 1 and visit_type = 'baseline')
+            or (visit_number > 1 and visit_type = 'follow_up')
+        )
+);
+
+create table if not exists public.neurohealth_public_followup_assessments (
+    id uuid primary key default gen_random_uuid(),
+    assessment_code text not null unique,
+    public_profile_id uuid not null
+        references public.neurohealth_public_followup_profiles(id)
+        on update cascade on delete restrict,
+    visit_id uuid not null
+        references public.neurohealth_public_followup_visits(id)
+        on update cascade on delete restrict,
+    visit_number integer not null check (visit_number >= 1),
+    visit_type text not null check (visit_type in ('baseline', 'follow_up')),
+    visit_date date not null,
     assessment_type text not null
-        check (assessment_type in ('stroke', 'cognitive', 'combined')),
+        check (assessment_type in ('stroke', 'cognitive')),
+    attempt_number integer not null default 1 check (attempt_number >= 1),
     screening_data_json jsonb not null default '{}'::jsonb,
     result_data_json jsonb not null default '{}'::jsonb,
     instrument_name text,
@@ -209,27 +233,27 @@ create table if not exists public.neurohealth_public_followup_visits (
     model_version text,
     submission_id uuid,
     created_at timestamptz not null default now(),
-    constraint public_followup_visit_number_unique
-        unique (public_profile_id, visit_number),
+    constraint public_followup_assessment_attempt_unique
+        unique (visit_id, assessment_type, attempt_number),
     constraint public_followup_submission_unique
-        unique (public_profile_id, submission_id),
-    constraint public_followup_baseline_number_check
-        check (
-            (visit_number = 1 and visit_type = 'baseline')
-            or (visit_number > 1 and visit_type = 'follow_up')
-        )
+        unique (public_profile_id, submission_id)
 );
 
 create index if not exists public_followup_profiles_status_idx
     on public.neurohealth_public_followup_profiles(follow_up_status, created_at desc);
 create index if not exists public_followup_visits_profile_date_idx
     on public.neurohealth_public_followup_visits(public_profile_id, visit_date, visit_number);
-create index if not exists public_followup_visits_assessment_idx
-    on public.neurohealth_public_followup_visits(assessment_type, visit_date desc);
+create index if not exists public_followup_assessments_profile_visit_idx
+    on public.neurohealth_public_followup_assessments(public_profile_id, visit_id, assessment_type);
+create index if not exists public_followup_assessments_type_date_idx
+    on public.neurohealth_public_followup_assessments(assessment_type, visit_date desc);
 
 alter table public.neurohealth_public_followup_profiles enable row level security;
 alter table public.neurohealth_public_followup_visits enable row level security;
+alter table public.neurohealth_public_followup_assessments enable row level security;
 revoke all on public.neurohealth_public_followup_profiles from anon, authenticated;
 revoke all on public.neurohealth_public_followup_visits from anon, authenticated;
+revoke all on public.neurohealth_public_followup_assessments from anon, authenticated;
 grant all on public.neurohealth_public_followup_profiles to service_role;
 grant all on public.neurohealth_public_followup_visits to service_role;
+grant all on public.neurohealth_public_followup_assessments to service_role;
