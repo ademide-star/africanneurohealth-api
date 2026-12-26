@@ -2251,6 +2251,7 @@ def participant_staff_issue_credential_code(
     authorization: Optional[str] = Header(default=None),
 ):
     researcher = _require_researcher(authorization)
+    _participant_rate_limit("staff-credential-issue:" + participant_id, limit=5)
     if not payload.identity_verified:
         raise HTTPException(status_code=403, detail="The participant's identity must be verified before credential recovery.")
     method = payload.verification_method.strip().lower()
