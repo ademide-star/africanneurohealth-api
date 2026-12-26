@@ -2377,7 +2377,7 @@ def create_public_followup_profile(payload: PublicFollowupEnrolmentCreate):
     # digest is stored in Supabase; the raw token is returned once.
     access_token = secrets.token_urlsafe(32)
     token_digest = _public_followup_token_digest(access_token)
-    public_code = "ANHI-" + secrets.token_hex(5).upper()
+    public_code = "ANHI-" + secrets.token_hex(8).upper()
     row = {
         "public_code": public_code,
         "access_token_hash": token_digest,
