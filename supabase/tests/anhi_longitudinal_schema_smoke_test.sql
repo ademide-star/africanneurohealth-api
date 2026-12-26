@@ -286,7 +286,7 @@ begin
             participant_id, contact_type, encrypted_contact_value,
             contact_lookup_hmac, verification_status, is_primary, verified_at
         ) values (
-            :'test_other_participant_id', 'email', decode('05060708', 'hex'),
+            (select participant_id from public.anhi_participants where participant_code = 'ANH-TEST-0002'), 'email', decode('05060708', 'hex'),
             'test-hmac-fingerprint', 'verified', true, now()
         );
         raise exception 'Duplicate verified primary email was incorrectly accepted';
