@@ -2,7 +2,7 @@
 
 ## Scope
 
-This is an additive foundation for the Africa-oriented African NeuroHealth Intelligence platform. It supports longitudinal follow-up of the same pseudonymous participant across repeated assessments and clinical events.
+This is an additive foundation for the Africa-oriented African NeuroHealth Intelligence platform. It supports longitudinal follow-up of the same pseudonymous participant across repeated assessments and clinical events. This layer is for approved ANHRL research-cohort follow-up; it is not the operational patient-record system for routine healthcare. The future public and health-centre service will need its own clinical records, facility-scoped permissions and clinical-consent workflow, kept separate from research participation.
 
 The current stroke prediction model and current cognitive prediction endpoint are not changed by this foundation. The new follow-up records are separate from both prediction endpoints.
 
