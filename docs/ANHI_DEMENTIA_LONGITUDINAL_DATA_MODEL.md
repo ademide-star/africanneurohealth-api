@@ -126,7 +126,7 @@ The saved shared profile should include only approved profile fields needed by A
 
 ### Stroke and Cognitive pathway enrolment
 
-Use **participant_pathway_enrolments** with pathway_enrolment_id, participant_id, pathway_code (`stroke` or `cognitive`), enrolment_date, eligibility_status, protocol_version, participation_status, status_effective_date, and source. Enforce one active enrolment per participant and pathway within the relevant programme/cohort scope.
+Use **participant_pathway_enrolments** with pathway_enrolment_id, participant_id, optional membership_id, pathway_code (`stroke` or `cognitive`), enrolment_date, eligibility_status, protocol_version, participation_status, status_effective_date, and source. Enforce one active enrolment per participant, pathway, and programme/cohort scope. The pathway record is the parent for that pathway's follow-up schedule.
 
 A participant may have stroke only, cognitive only, or both. The shared profile is collected once and is linked to both. Each pathway has its own baseline and follow-up history, so enrolling in Cognitive Health later does not require a duplicate participant or a new account.
 
@@ -138,7 +138,7 @@ Use a cohort table because a participant may be enrolled in more than one approv
 
 **participant_cohort_memberships** should contain membership_id, participant_id, cohort_id, enrolment_date, eligibility_status, eligibility_rule_version, participation_status, status_effective_date, and source_cohort_reference.
 
-The participant remains one person in participants. Cohort membership records describe which study datasets the person belongs to. participation_status should use a controlled list such as enrolled, active, completed, withdrawn, lost_to_follow_up, or deceased. Follow-up schedules should be associated with the relevant cohort membership so that withdrawal or loss to follow-up from one study does not silently change the person's status in every other approved ANHI activity.
+The participant remains one person in participants. Cohort membership records describe which study datasets the person belongs to. participation_status should use a controlled list such as enrolled, active, completed, withdrawn, lost_to_follow_up, or deceased. Pathway follow-up schedules are linked to participant_pathway_enrolments; each pathway enrolment may reference the relevant cohort membership. This keeps study participation status separate from Stroke/Cognitive follow-up.
 
 ### B2. participant_consents
 
@@ -161,7 +161,7 @@ One row for each actual assessment encounter. The visit is the shared container 
 | profile_version_id | Shared profile version in effect for this encounter |
 | visit_date | Actual date the assessment took place |
 | age_at_visit_years / age_precision | Age on the visit date where the date of birth is not held in the restricted identity store; record whether exact or estimated |
-| assessment_type | baseline, follow_up, or unscheduled |
+| encounter_note | Optional short structured purpose/context; pathway assessment type is stored in visit_pathways |
 | site_id | Site where this visit occurred; supports transfer between sites |
 | assessor_code | Coded staff identifier |
 | visit_completion_status | Draft, submitted, or locked data-entry state |
@@ -173,7 +173,7 @@ Recommended constraints:
 - Every visit must reference exactly one existing participant.
 - visit_id is unique.
 - visit_sequence is unique within a participant.
-- Baseline status is tracked per pathway in visit_pathways, not once globally per participant. A participant can therefore have a Stroke baseline at one time and a Cognitive baseline later.
+- Baseline status is tracked per pathway in visit_pathways, not globally on visits or participants. Enforce at most one baseline visit_pathways row per pathway_enrolment_id, unless a documented protocol exception is approved.
 - visit_date is the actual assessment date. It must not be populated with a planned date or data-entry date.
 - A participant can have many follow-up and unscheduled visits.
 
@@ -183,7 +183,7 @@ A missed appointment is not an assessment visit and must not create a completed 
 
 **visit_pathways** records which pathway modules were actually completed during an encounter. Each row should contain visit_pathway_id, visit_id, pathway_enrolment_id, pathway_code (stroke or cognitive), pathway_assessment_type (baseline, follow_up, or unscheduled), pathway_completion_status, and completion timestamp.
 
-A single physical visit may have two rows in visit_pathways if both Stroke and Cognitive Health are assessed. The same visit_id is shared; the module status and assessment type remain separately recorded. A visit must not be marked as a completed Stroke follow-up merely because the Cognitive module was completed, or vice versa.
+A single physical visit may have two rows in visit_pathways if both Stroke and Cognitive Health are assessed. The same visit_id is shared; the module status and assessment type remain separately recorded. Enforce one row per visit_id and pathway_enrolment_id, and ensure pathway_code matches the referenced enrolment. A visit must not be marked as a completed Stroke follow-up merely because the Cognitive module was completed, or vice versa. Enforce at most one baseline visit_pathways row per pathway_enrolment_id unless a documented protocol exception is approved.
 
 Tracks the planned follow-up cycle separately for each pathway, including missed visits where no assessment record exists.
 
