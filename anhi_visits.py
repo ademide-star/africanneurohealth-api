@@ -67,7 +67,7 @@ def _clean_payload(value, depth=0):
 
 
 def register_anhi_visit_routes(app, supabase_rest, require_participant,
-                               require_researcher, participant_now):
+                               require_researcher, participant_now, protocol_status):
     allowed_pathways = {"stroke", "cognitive"}
 
     def _participant_enrolments(participant_id, requested):
@@ -108,15 +108,16 @@ def register_anhi_visit_routes(app, supabase_rest, require_participant,
             query=urlencode({
                 "select": "consent_id,follow_up_permission,consent_decision",
                 "participant_id": f"eq.{participant_id}",
-                "consent_decision": "eq.granted",
-                "follow_up_permission": "eq.true",
                 "order": "consent_date.desc,created_at.desc",
-                "limit": "20",
+                "limit": "1",
             }), prefer="return=representation"
         ) or []
-        return any(row.get("follow_up_permission") and row.get("consent_decision") == "granted" for row in consent)
+        return bool(consent and consent[0].get("follow_up_permission") and consent[0].get("consent_decision") == "granted")
 
     def _write_visit(participant_id, payload, actor_role, actor_code):
+        gate = protocol_status()
+        if not gate.get("collection_enabled"):
+            raise HTTPException(status_code=423, detail=gate.get("message", "Research collection is disabled."))
         requested = [str(x).strip().lower() for x in payload.pathways]
         if not requested or len(set(requested)) != len(requested) or any(x not in allowed_pathways for x in requested):
             raise HTTPException(status_code=422, detail="Select Stroke, Cognitive, or both pathways once each.")
@@ -275,10 +276,6 @@ def register_anhi_visit_routes(app, supabase_rest, require_participant,
     @app.post("/research/participants/{participant_id}/visits")
     def researcher_submit_visit(participant_id: str, payload: ANHIVisitCreate, authorization: Optional[str] = Header(default=None)):
         researcher = require_researcher(authorization)
-        status = app.state.protocol_collection_status() if hasattr(app.state, "protocol_collection_status") else None
-        # Researcher route is gated by the same server-side protocol switch as pathway enrolment.
-        if status is not None and not status.get("collection_enabled"):
-            raise HTTPException(status_code=423, detail=status.get("message", "Research collection is disabled."))
         participant = supabase_rest(
             "anhi_participants", "GET",
             query=urlencode({"select": "participant_id,registry_status", "participant_id": f"eq.{participant_id}", "registry_status": "eq.active", "limit": "1"}),
