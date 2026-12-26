@@ -1,11 +1,11 @@
-# ANHI Dementia and Cognitive Health: Longitudinal Data Model
+# ANHI Stroke and Cognitive Health: Participant Accounts and Longitudinal Data Model
 
 **Status:** Design specification for review before database implementation  
-**Scope:** Participant-centred cognitive health and dementia follow-up, with a shared participant/visit structure that can later support the wider ANHI stroke and other health pathways.
+**Scope:** One participant registry and reusable login for the shared ANHI profile, with separate longitudinal Stroke Health and Cognitive Health (including dementia screening/follow-up) pathways. A participant may enrol in either pathway or both.
 
 ## 1. Design decision
 
-ANHI must store a person separately from each assessment performed on that person.
+ANHI must store a person separately from each assessment performed on that person. The shared participant account and saved profile must work across both Stroke Health and Cognitive Health; neither pathway should create a second participant record.
 
 - A **participant** is one enrolled person and has one persistent participant identifier for the lifetime of that person's record in the relevant ANHI study.
 - A **visit** is one actual assessment encounter and has its own unique visit identifier.
@@ -27,8 +27,9 @@ The proposed tables below are additive. This specification does not alter or del
 The principal relationships are:
 
 - One participant can belong to one or more study cohorts through explicit cohort-membership records.
+- One participant has one persistent account/profile identity and may enrol in Stroke Health, Cognitive Health, or both.
 - One participant has many visits.
-- One cohort membership has its own follow-up schedule and participation status.
+- Each pathway enrolment has its own follow-up schedule and participation status.
 - One participant has many clinical outcomes and referrals.
 - One actual visit can have multiple blood-pressure readings, glucose measurements, vascular risk-factor observations, cognitive test records, functional assessment records, caregiver reports, and referrals.
 - One cognitive test record can have multiple domain scores and, where permitted, item-level responses.
@@ -36,19 +37,19 @@ The principal relationships are:
 
 Conceptually:
 
-    SITE 1 ─── many PARTICIPANTS 1 ─── many COHORT MEMBERSHIPS ─── COHORT
-                                  │
-                                  ├── many VISITS
-                                  │      ├── VASCULAR MEASUREMENTS
-                                  │      ├── COGNITIVE TEST RECORDS ─── DOMAIN SCORES
-                                  │      ├── FUNCTIONAL ASSESSMENTS
-                                  │      ├── CAREGIVER REPORTS
-                                  │      └── REFERRALS
-                                  ├── FOLLOW-UP SCHEDULE (per cohort membership)
-                                  ├── CONSENT HISTORY
-                                  ├── CLINICAL OUTCOMES
-                                  ├── MODEL PREDICTIONS
-                                  └── DATASET SPLIT ASSIGNMENT (per participant)
+    PARTICIPANT 1 ─── 1 PARTICIPANT ACCOUNT
+          │          ├── many PROFILE VERSIONS
+          │          ├── STROKE PATHWAY ENROLMENT ─── STROKE FOLLOW-UP SCHEDULE
+          │          ├── COGNITIVE PATHWAY ENROLMENT ─── COGNITIVE FOLLOW-UP SCHEDULE
+          │          ├── many VISITS ─── VISIT PATHWAYS (stroke, cognitive, or both)
+          │          │      ├── VASCULAR MEASUREMENTS
+          │          │      ├── COGNITIVE TESTS ─── DOMAIN SCORES
+          │          │      ├── FUNCTIONAL ASSESSMENTS
+          │          │      ├── CAREGIVER REPORTS
+          │          │      └── REFERRALS
+          │          ├── COHORT MEMBERSHIPS / CONSENT HISTORY
+          │          ├── CLINICAL OUTCOMES / MODEL PREDICTIONS
+          │          └── DATASET SPLIT ASSIGNMENT (per participant)
 
 ## 4. Core tables and required data
 
@@ -85,6 +86,50 @@ One row per enrolled person. This is the master record and must never be duplica
 The participant code is pseudonymous, not anonymous. Direct identifiers must not be embedded in it. Any name, phone number, address, next-of-kin details, or other re-identification key must be held in a separate, encrypted linkage store with more restrictive permissions. The research and analytics tables should use participant_id only.
 
 
+
+
+### Participant account and secure return access
+
+The public participant journey should support a persistent account. Registration is not repeated each time a participant returns.
+
+**Recommended participant-facing credential:** generate a unique ANHI Participant ID (for example, a non-sequential code such as `ANH-7K4P-9Q2M`) and give it to the participant. The participant uses this ID as the login name and creates a private password during first-time activation. The ID is an identifier, not a password or a secret. A separate one-time activation code may be provided at registration and must expire after use or a short validity window.
+
+The participant must not be asked to use their name, date of birth, telephone number, or other personal information as their password. A verified email/phone one-time code can be offered as an alternative or recovery factor where available. For participants without reliable personal email/phone access, an authorised site worker can issue a time-limited activation code after the approved identity-verification process.
+
+**Suggested data components:**
+
+- **participant_accounts:** one account per participant, with account_id, participant_id (unique foreign key), authentication_subject_id where a managed identity provider is used, account_status (pending_activation, active, locked, disabled), created_at, activated_at, last_login_at, and credential_recovery state. Do not store a plaintext password or permanent activation code.
+- **participant_login_identifiers:** unique ANHI Participant ID plus optional verified email/phone login identifiers. Store verification status and timestamps; keep contact values in the restricted identity store.
+- **participant_account_events:** activation, successful/failed login, password reset, recovery, lock/unlock, and account disable events with timestamps and security-safe metadata. Do not log passwords, one-time codes, bearer tokens, or full authentication secrets.
+
+Authentication should use a maintained identity service where available. If the existing backend's custom authentication framework is extended, participant authentication must be a distinct role and flow from researcher/admin authentication. Store only a modern salted password hash (prefer Argon2id; never plaintext or reversible encryption), rate-limit login/activation/recovery attempts, expire one-time codes, use HTTPS, issue short-lived revocable sessions, and provide a secure password-reset process. A participant ID alone must never grant access.
+
+Do not use the current 12-hour field-mode participant token as the long-term login mechanism. That token is presently issued when an authenticated researcher creates a field participant record; it is not a self-service participant login/recovery system. Add a separate participant activation/login/profile flow, and preserve the researcher and admin login flows.
+
+**Expected registration and return journey:**
+
+1. At first registration, check whether the person already has an ANHI account using the approved duplicate-resolution process. Do not auto-merge people solely because names or dates of birth match.
+2. Create one participant record and one participant account. Generate the ANHI Participant ID and a single-use activation code.
+3. Collect the shared health profile once, save it to that participant, and record the applicable consent/protocol metadata.
+4. Activate the account; the participant sets their password or completes the approved OTP-based setup. Show/print the ANHI Participant ID and explain how to keep it private.
+5. On a later visit, the participant signs in with the ANHI Participant ID and password or verified OTP. Load the saved shared profile and current pathway/follow-up status.
+6. Let the participant review and update profile details when they change. Do not force a complete profile re-entry. Record profile changes as new versions; retain the version used for each assessment visit.
+7. Ask only for information that is genuinely new for the current visit, including visit-specific measurements and the Stroke and/or Cognitive Health modules due.
+
+The sign-in session must be tied to the authenticated account and participant_id on the server. Never trust a participant_id sent by the browser as proof of access. Participants can access only their own profile, visits, follow-up schedule, and permitted results. Researcher access remains role-based and separately audited.
+
+### Shared profile persistence and history
+
+Use **participant_profile_versions** to preserve shared profile history. Suggested fields: profile_version_id, participant_id, profile_schema_version, effective_from, effective_to, profile_data (or approved typed profile fields), updated_by_role, update_reason, and created_at. Enforce one current version per participant. The visit should reference the profile_version_id that was current when the visit was recorded.
+
+The saved shared profile should include only approved profile fields needed by ANHI, such as the existing shared demographic and health-context questions. Direct contact and identity details must stay in the restricted identity store, not inside profile_data. A profile update creates a new version; it must not overwrite the historical profile snapshot used to interpret an earlier assessment.
+
+### Stroke and Cognitive pathway enrolment
+
+Use **participant_pathway_enrolments** with pathway_enrolment_id, participant_id, pathway_code (`stroke` or `cognitive`), enrolment_date, eligibility_status, protocol_version, participation_status, status_effective_date, and source. Enforce one active enrolment per participant and pathway within the relevant programme/cohort scope.
+
+A participant may have stroke only, cognitive only, or both. The shared profile is collected once and is linked to both. Each pathway has its own baseline and follow-up history, so enrolling in Cognitive Health later does not require a duplicate participant or a new account.
+
 ### B1. cohorts and participant_cohort_memberships
 
 Use a cohort table because a participant may be enrolled in more than one approved ANHI study or sub-study. Do not create a duplicate participant simply because the person joins another cohort.
@@ -105,14 +150,15 @@ The signed consent document and any direct identifiers remain in the separately 
 
 ### C. visits
 
-One row for each actual assessment encounter.
+One row for each actual assessment encounter. The visit is the shared container for one or both pathway modules completed on that date.
 
 | Field | Purpose |
 |---|---|
 | visit_id | Unique UUID primary key |
 | participant_id | Foreign key to participants |
 | membership_id | Optional or required cohort-membership link for a research visit; required when the visit belongs to a defined cohort |
-| visit_sequence | Sequence within that participant and cohort membership, such as 1, 2, 3 |
+| visit_sequence | Sequence of actual encounters for that participant, such as 1, 2, 3 |
+| profile_version_id | Shared profile version in effect for this encounter |
 | visit_date | Actual date the assessment took place |
 | age_at_visit_years / age_precision | Age on the visit date where the date of birth is not held in the restricted identity store; record whether exact or estimated |
 | assessment_type | baseline, follow_up, or unscheduled |
@@ -126,26 +172,30 @@ Recommended constraints:
 
 - Every visit must reference exactly one existing participant.
 - visit_id is unique.
-- visit_sequence is unique within the relevant participant/cohort-membership scope.
-- Only one baseline visit is allowed per participant unless a documented protocol exception is approved.
+- visit_sequence is unique within a participant.
+- Baseline status is tracked per pathway in visit_pathways, not once globally per participant. A participant can therefore have a Stroke baseline at one time and a Cognitive baseline later.
 - visit_date is the actual assessment date. It must not be populated with a planned date or data-entry date.
 - A participant can have many follow-up and unscheduled visits.
 
 A missed appointment is not an assessment visit and must not create a completed visit record with fabricated clinical measurements.
 
-### D. follow_up_schedule
+### D. visit_pathways and follow_up_schedule
 
-Tracks the planned follow-up cycle and its outcome, including missed visits where no assessment record exists.
+**visit_pathways** records which pathway modules were actually completed during an encounter. Each row should contain visit_pathway_id, visit_id, pathway_enrolment_id, pathway_code (stroke or cognitive), pathway_assessment_type (baseline, follow_up, or unscheduled), pathway_completion_status, and completion timestamp.
+
+A single physical visit may have two rows in visit_pathways if both Stroke and Cognitive Health are assessed. The same visit_id is shared; the module status and assessment type remain separately recorded. A visit must not be marked as a completed Stroke follow-up merely because the Cognitive module was completed, or vice versa.
+
+Tracks the planned follow-up cycle separately for each pathway, including missed visits where no assessment record exists.
 
 | Field | Purpose |
 |---|---|
 | follow_up_id | Unique primary key |
-| membership_id | Cohort membership being followed |
-| follow_up_sequence | Planned follow-up sequence within that membership |
+| pathway_enrolment_id | Stroke or Cognitive pathway enrolment being followed |
+| follow_up_sequence | Planned follow-up sequence within that pathway enrolment |
 | planned_due_date | Expected date or window for follow-up |
 | contact_date | Date follow-up contact or attempt occurred |
 | follow_up_status | scheduled, completed, missed, withdrawn, lost_to_follow_up, deceased, or rescheduled |
-| completed_visit_id | Nullable link to visits when an assessment was completed |
+| completed_visit_id | Nullable link to the encounter when this pathway assessment was completed; must have a matching visit_pathways row |
 | status_reason_code | Standard reason where applicable |
 | recorded_by | Coded staff identifier |
 | recorded_at | Timestamp |
@@ -161,7 +211,7 @@ The status meanings must be applied consistently:
 
 A separate follow_up_attempts table is recommended if ANHI needs to record multiple calls, messages, home visits, or other contact attempts for one scheduled follow-up. It should store attempt date, method, outcome code, and staff code, not unnecessary personal details.
 
-The participant's registry_status describes the registry-level record. The cohort membership's participation_status describes participation in that specific study. The follow_up_schedule preserves the history of each planned follow-up cycle. These three concepts must not be collapsed into one field.
+The participant's registry_status describes the registry-level record. Each pathway enrolment's participation_status describes participation in Stroke or Cognitive Health. Cohort membership records describe study participation. Each pathway's follow_up_schedule preserves its own planned follow-up history. These concepts must not be collapsed into one field.
 
 ### E. vascular_assessments and measurements
 
@@ -407,9 +457,12 @@ Before records can be marked submitted or locked:
 
 The following are the recommended fixed design decisions:
 
-- One persistent participant record per person.
-- One unique visit record per actual assessment encounter.
-- Baseline, follow-up, and unscheduled are visit types.
+- One persistent participant record and one participant account per person.
+- Generate an ANHI Participant ID plus a separate password/OTP-based authentication factor; the ID alone never grants access.
+- Save the shared profile once, load it at return login, and version genuine profile changes.
+- One unique visit record per actual assessment encounter, with one or both pathway modules linked to it.
+- Baseline, follow-up, and unscheduled are tracked for each pathway module within a visit.
+- Stroke and Cognitive Health have separate follow-up tracks; a combined encounter can satisfy both when both pathway modules are completed.
 - Planned/missed follow-ups are tracked separately from completed assessment visits.
 - Clinical variables and test results are linked to the visit on which they were measured.
 - Clinical diagnoses and outcomes are distinct from screening results and model predictions.
@@ -418,4 +471,17 @@ The following are the recommended fixed design decisions:
 - Machine-learning partitions are assigned once per participant per dataset release.
 - Existing public anonymous assessment logging remains separate and unchanged.
 
-This is a database design specification only. No production schema, database migration, API endpoint, frontend workflow, or model retraining is implemented by this document.
+## 11. Current implementation boundary and required next work
+
+The current backend has a researcher-created field participant flow that generates a pseudonymous research ID and a 12-hour participant token. It also has researcher/admin authentication. That is not yet the persistent participant account, self-service sign-in, account recovery, or shared-profile retrieval flow specified here. The public anonymous assessment logger is separate and should remain available for genuinely anonymous use, but it must not be mistaken for a longitudinal registered participant account.
+
+Implementation should add, after design approval:
+
+1. Database migrations for participant accounts, participant profile versions, pathway enrolments, visit_pathways, and pathway-specific follow-up schedules.
+2. Participant activation and login endpoints, separate from researcher/admin authentication and existing field-mode token issuance.
+3. Authenticated endpoints to retrieve and update the signed-in participant's saved shared profile and to retrieve their own pathway status, visits, follow-ups, and permitted results.
+4. Frontend registration, activation, login, sign-out, password recovery, and returning-participant flows.
+5. Visit creation that loads the saved profile and prompts only for the pathway module(s) due or selected.
+6. Automated security and data-integrity tests, including cross-account access denial, duplicate registration, login throttling, token expiry/revocation, profile version history, and mixed Stroke/Cognitive follow-up cases.
+
+This document is a design specification only. No production schema, participant login, shared-profile retrieval, API endpoint, frontend workflow, or model retraining is implemented by this document.
