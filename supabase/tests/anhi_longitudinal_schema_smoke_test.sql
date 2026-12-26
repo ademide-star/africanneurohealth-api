@@ -14,8 +14,8 @@ begin
       and c.relname like 'anhi_%'
       and c.relrowsecurity;
 
-    if protected_count <> 30 then
-        raise exception 'Expected 30 ANHI tables with RLS enabled, found %', protected_count;
+    if protected_count <> 31 then
+        raise exception 'Expected 31 ANHI tables with RLS enabled, found %', protected_count;
     end if;
 
     if has_table_privilege('anon', 'public.anhi_participants', 'select') then
@@ -70,6 +70,12 @@ returning account_id as test_account_id \gset
 insert into public.anhi_participant_account_events (
     account_id, event_type, source_role
 ) values (:'test_account_id', 'activation_succeeded', 'participant');
+
+insert into public.anhi_participant_sessions (
+    account_id, token_jti_hash, expires_at
+) values (
+    :'test_account_id', 'test-session-jti-hash', now() + interval '8 hours'
+);
 
 insert into public.anhi_participant_contacts (
     participant_id, contact_type, encrypted_contact_value,
