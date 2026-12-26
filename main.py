@@ -1986,6 +1986,7 @@ def update_longitudinal_enrolment_status(
             "follow_up_status": new_status,
             "status_updated_by": str(staff.get("sub", "researcher"))[:120],
             "status_updated_at": datetime.now(timezone.utc).isoformat(),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
         },
         query=urlencode({"research_id": f"eq.{research_id}"}),
         prefer="return=minimal",
