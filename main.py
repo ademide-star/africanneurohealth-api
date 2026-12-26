@@ -4,9 +4,9 @@ Loads your trained .pkl models and serves predictions to the HTML frontend.
 Deploy on Render (free tier) at: https://africanneurohealth-api-jhke.onrender.com
 """
 
-from fastapi import FastAPI, HTTPException, Header
+from fastapi import FastAPI, HTTPException, Header, Request
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Optional
 import joblib
 import pandas as pd
@@ -26,7 +26,12 @@ from email.message import EmailMessage
 import urllib.request
 import urllib.error
 from urllib.parse import urlencode, urlparse
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
+from threading import Lock
+
+from argon2 import PasswordHasher
+from argon2.exceptions import VerifyMismatchError, VerificationError, InvalidHashError
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -882,6 +887,130 @@ class LoginRequest(BaseModel):
     role: str = "researcher"
 
 
+
+
+class ParticipantSelfRegistrationRequest(BaseModel):
+    email: str
+    requested_pathways: list[str] = Field(default_factory=list)
+
+
+class ParticipantSelfRegistrationVerify(BaseModel):
+    email: str
+    verification_code: str
+
+
+class ParticipantStaffRegistration(BaseModel):
+    age: Optional[int] = None
+    sex: Optional[str] = None
+    site_id: Optional[str] = None
+    email: Optional[str] = None
+    requested_pathways: list[str] = Field(default_factory=list)
+
+
+class ParticipantActivateRequest(BaseModel):
+    participant_code: str
+    activation_code: str
+    password: str
+
+
+class ParticipantLoginRequest(BaseModel):
+    participant_code: str
+    password: str
+
+
+class ParticipantProfileUpdate(BaseModel):
+    profile_data: dict
+    update_reason: Optional[str] = None
+
+
+class ParticipantRecoveryRequest(BaseModel):
+    email: str
+
+
+class ParticipantRecoveryConfirm(BaseModel):
+    email: str
+    recovery_code: str
+    new_password: str
+
+
+class ParticipantPathwayEnrolmentRequest(BaseModel):
+    pathway_code: str
+    consent_confirmed: bool
+    consent_version: str
+    consent_date: Optional[str] = None
+    approved_data_use_scopes: list[str] = Field(default_factory=list)
+    follow_up_permission: bool = True
+    data_sharing_permission: bool = False
+    cohort_id: Optional[str] = None
+
+
+class ParticipantFollowUpScheduleRequest(BaseModel):
+    follow_up_sequence: int
+    planned_due_date: str
+
+
+
+
+class ParticipantSelfRegistrationRequest(BaseModel):
+    email: str
+    requested_pathways: list[str] = Field(default_factory=list)
+
+
+class ParticipantSelfRegistrationVerify(BaseModel):
+    email: str
+    verification_code: str
+
+
+class ParticipantStaffRegistration(BaseModel):
+    age: Optional[int] = None
+    sex: Optional[str] = None
+    site_id: Optional[str] = None
+    email: Optional[str] = None
+    requested_pathways: list[str] = Field(default_factory=list)
+
+
+class ParticipantActivateRequest(BaseModel):
+    participant_code: str
+    activation_code: str
+    password: str
+
+
+class ParticipantLoginRequest(BaseModel):
+    participant_code: str
+    password: str
+
+
+class ParticipantProfileUpdate(BaseModel):
+    profile_data: dict
+    update_reason: Optional[str] = None
+
+
+class ParticipantRecoveryRequest(BaseModel):
+    email: str
+
+
+class ParticipantRecoveryConfirm(BaseModel):
+    email: str
+    recovery_code: str
+    new_password: str
+
+
+class ParticipantPathwayEnrolmentRequest(BaseModel):
+    pathway_code: str
+    consent_confirmed: bool
+    consent_version: str
+    consent_date: Optional[str] = None
+    approved_data_use_scopes: list[str] = Field(default_factory=list)
+    follow_up_permission: bool = True
+    data_sharing_permission: bool = False
+    cohort_id: Optional[str] = None
+
+
+class ParticipantFollowUpScheduleRequest(BaseModel):
+    follow_up_sequence: int
+    planned_due_date: str
+
+
 class ResearcherAccessRequest(BaseModel):
     full_name: str
     email: str
@@ -898,6 +1027,386 @@ class AccessDecision(BaseModel):
 
 class ChangePasswordRequest(BaseModel):
     new_password: str
+
+
+
+
+# ── Longitudinal ANHI participant accounts ──────────────────────────────
+# Participant accounts are separate from researcher/admin authentication.
+# Contact encryption and password hashing are backend-only operations.
+_PARTICIPANT_PASSWORD_HASHER = PasswordHasher(time_cost=3, memory_cost=65536, parallelism=2)
+_PARTICIPANT_RATE_LIMIT: dict[str, list[float]] = {}
+_PARTICIPANT_RATE_LOCK = Lock()
+_PARTICIPANT_PROFILE_DENY_KEYS = {
+    "name", "fullname", "firstname", "lastname", "patientname", "participantname",
+    "email", "emailaddress", "phone", "phonenumber", "mobile", "address", "street",
+    "hospitalnumber", "nationalid", "passportnumber", "dateofbirth", "dob",
+    "contactdetails", "nextofkin", "emergencycontact", "password", "activationcode",
+    "recoverycode", "token", "participantcode", "participantid", "userid"
+}
+_PARTICIPANT_ALLOWED_PATHWAYS = {"stroke", "cognitive"}
+_PARTICIPANT_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+
+def _participant_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _participant_rate_limit(key: str, limit: int = 8, window_seconds: int = 900) -> None:
+    now = time.monotonic()
+    with _PARTICIPANT_RATE_LOCK:
+        attempts = [stamp for stamp in _PARTICIPANT_RATE_LIMIT.get(key, []) if now - stamp < window_seconds]
+        if len(attempts) >= limit:
+            raise HTTPException(status_code=429, detail="Too many attempts. Please try again later.")
+        attempts.append(now)
+        _PARTICIPANT_RATE_LIMIT[key] = attempts
+
+
+def _participant_contact_keys() -> tuple[bytes, bytes]:
+    configured = os.getenv("PARTICIPANT_CONTACT_ENCRYPTION_KEY", "").strip()
+    if len(configured) < 32:
+        raise HTTPException(
+            status_code=503,
+            detail="Participant contact protection is not configured. Set PARTICIPANT_CONTACT_ENCRYPTION_KEY on the backend.",
+        )
+    material = configured.encode("utf-8")
+    encryption_key = hashlib.sha256(b"ANHI/contact-encryption/v1/" + material).digest()
+    lookup_key = hashlib.sha256(b"ANHI/contact-lookup/v1/" + material).digest()
+    return encryption_key, lookup_key
+
+
+def _participant_normalize_email(value: str) -> str:
+    email = (value or "").strip().lower()
+    if len(email) > 254 or not re.fullmatch(r"[^@\\s]+@[^@\\s]+\\.[^@\\s]+", email):
+        raise HTTPException(status_code=422, detail="Enter a valid email address.")
+    return email
+
+
+def _participant_contact_hmac(email: str) -> str:
+    _, lookup_key = _participant_contact_keys()
+    return _b64url(hmac.new(lookup_key, email.encode("utf-8"), hashlib.sha256).digest())
+
+
+def _participant_encrypt_contact(email: str) -> str:
+    encryption_key, _ = _participant_contact_keys()
+    nonce = secrets.token_bytes(12)
+    encrypted = AESGCM(encryption_key).encrypt(nonce, email.encode("utf-8"), b"ANHI-contact-v1")
+    return "\\\\x" + (b"ANHI1" + nonce + encrypted).hex()
+
+
+def _participant_decrypt_contact(value: str) -> str:
+    encryption_key, _ = _participant_contact_keys()
+    text = str(value or "")
+    if text.startswith("\\\\x"):
+        text = text[2:]
+    raw = bytes.fromhex(text)
+    if not raw.startswith(b"ANHI1") or len(raw) < 34:
+        raise ValueError("Unsupported participant contact ciphertext.")
+    return AESGCM(encryption_key).decrypt(raw[5:17], raw[17:], b"ANHI-contact-v1").decode("utf-8")
+
+
+def _participant_secret_hash(purpose: str, value: str, context: str = "") -> str:
+    secret = _auth_secret()
+    message = f"ANHI/{purpose}/v1/{context}/{value}".encode("utf-8")
+    return _b64url(hmac.new(secret, message, hashlib.sha256).digest())
+
+
+def _participant_new_code() -> str:
+    chars = "".join(secrets.choice(_PARTICIPANT_CODE_ALPHABET) for _ in range(12))
+    return "ANH-" + "-".join((chars[:4], chars[4:8], chars[8:]))
+
+
+def _participant_new_activation_code() -> str:
+    return secrets.token_urlsafe(12)
+
+
+def _participant_hash_password(password: str) -> str:
+    if not 12 <= len(password) <= 200:
+        raise HTTPException(status_code=422, detail="Choose a password between 12 and 200 characters.")
+    return _PARTICIPANT_PASSWORD_HASHER.hash(password)
+
+
+def _participant_verify_password(password: str, encoded: str) -> bool:
+    if not encoded or not str(encoded).startswith("$argon2id$"):
+        return False
+    try:
+        return _PARTICIPANT_PASSWORD_HASHER.verify(encoded, password)
+    except (VerifyMismatchError, VerificationError, InvalidHashError, ValueError):
+        return False
+
+
+def _participant_event(account_id: str, event_type: str, source_role: str, safe_metadata: Optional[dict] = None) -> None:
+    _supabase_rest(
+        "anhi_participant_account_events",
+        "POST",
+        [{
+            "account_id": account_id,
+            "event_type": event_type,
+            "source_role": source_role,
+            "safe_metadata": safe_metadata or {},
+        }],
+        prefer="return=minimal",
+    )
+
+
+def _participant_create_code() -> str:
+    # Check before insert to avoid ordinary collisions. The database unique
+    # constraint remains the final concurrency-safe guard.
+    for _ in range(12):
+        code = _participant_new_code()
+        rows = _supabase_rest(
+            "anhi_participants", "GET",
+            query=urlencode({"select": "participant_id", "participant_code": f"eq.{code}", "limit": "1"}),
+            prefer="return=representation",
+        ) or []
+        if not rows:
+            return code
+    raise HTTPException(status_code=503, detail="A participant identifier could not be generated. Please retry.")
+
+
+def _participant_profile_scrub(profile: dict) -> dict:
+    if not isinstance(profile, dict):
+        raise HTTPException(status_code=422, detail="Profile data must be an object.")
+    try:
+        serialized = json.dumps(profile, allow_nan=False)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=422, detail="Profile data must contain valid JSON values only.")
+    if len(serialized.encode("utf-8")) > 20000:
+        raise HTTPException(status_code=413, detail="Shared profile is too large.")
+
+    def inspect(value):
+        if isinstance(value, dict):
+            output = {}
+            for key, item in value.items():
+                normalized = re.sub(r"[^a-z0-9]", "", str(key).lower())
+                if normalized in _PARTICIPANT_PROFILE_DENY_KEYS:
+                    raise HTTPException(
+                        status_code=422,
+                        detail="Do not put direct identifiers, contact details, credentials, or account IDs in the shared health profile.",
+                    )
+                output[str(key)[:100]] = inspect(item)
+            return output
+        if isinstance(value, list):
+            if len(value) > 300:
+                raise HTTPException(status_code=422, detail="A profile list contains too many items.")
+            return [inspect(item) for item in value]
+        if isinstance(value, (str, int, float, bool)) or value is None:
+            return value
+        raise HTTPException(status_code=422, detail="Profile data contains an unsupported value.")
+
+    return inspect(profile)
+
+
+def _participant_issue_session(account: dict, participant: dict) -> dict:
+    jti = secrets.token_urlsafe(32)
+    expires_seconds = 28800
+    expires_at = datetime.now(timezone.utc) + timedelta(seconds=expires_seconds)
+    _supabase_rest(
+        "anhi_participant_sessions",
+        "POST",
+        [{
+            "account_id": account["account_id"],
+            "token_jti_hash": _participant_secret_hash("session-jti", jti, account["account_id"]),
+            "expires_at": expires_at.isoformat(),
+        }],
+        prefer="return=minimal",
+    )
+    token = _make_token({
+        "sub": participant["participant_id"],
+        "participant_id": participant["participant_id"],
+        "participant_code": participant["participant_code"],
+        "role": "participant",
+        "account_id": account["account_id"],
+        "jti": jti,
+    }, expires_seconds=expires_seconds)
+    return {"access_token": token, "token_type": "bearer", "expires_in": expires_seconds}
+
+
+def _require_participant(authorization: Optional[str]) -> dict:
+    claims = _claims_from_request(authorization)
+    if claims.get("role") != "participant" or not claims.get("account_id") or not claims.get("jti"):
+        raise HTTPException(status_code=403, detail="A registered participant account is required.")
+    session_hash = _participant_secret_hash("session-jti", str(claims["jti"]), str(claims["account_id"]))
+    sessions = _supabase_rest(
+        "anhi_participant_sessions", "GET",
+        query=urlencode({
+            "select": "participant_session_id,expires_at",
+            "account_id": f"eq.{claims['account_id']}",
+            "token_jti_hash": f"eq.{session_hash}",
+            "revoked_at": "is.null",
+            "expires_at": f"gt.{_participant_now()}",
+            "limit": "1",
+        }),
+        prefer="return=representation",
+    ) or []
+    if not sessions:
+        raise HTTPException(status_code=401, detail="Participant session is expired or has been signed out.")
+    accounts = _supabase_rest(
+        "anhi_participant_accounts", "GET",
+        query=urlencode({
+            "select": "account_id,participant_id,account_status",
+            "account_id": f"eq.{claims['account_id']}",
+            "participant_id": f"eq.{claims['participant_id']}",
+            "limit": "1",
+        }),
+        prefer="return=representation",
+    ) or []
+    if not accounts or accounts[0].get("account_status") != "active":
+        raise HTTPException(status_code=401, detail="Participant account is unavailable.")
+    participant = _supabase_rest(
+        "anhi_participants", "GET",
+        query=urlencode({
+            "select": "participant_id,participant_code,registry_status",
+            "participant_id": f"eq.{claims['participant_id']}",
+            "limit": "1",
+        }),
+        prefer="return=representation",
+    ) or []
+    if not participant or participant[0].get("registry_status") in {"deceased", "closed"}:
+        raise HTTPException(status_code=403, detail="This participant record is not available for sign-in.")
+    return {**claims, "account": accounts[0], "participant": participant[0]}
+
+
+def _participant_current_profile(participant_id: str) -> dict:
+    rows = _supabase_rest(
+        "anhi_participant_profile_versions", "GET",
+        query=urlencode({
+            "select": "profile_version_id,profile_schema_version,profile_data,effective_from,created_at",
+            "participant_id": f"eq.{participant_id}",
+            "effective_to": "is.null",
+            "order": "effective_from.desc",
+            "limit": "1",
+        }),
+        prefer="return=representation",
+    ) or []
+    return rows[0] if rows else {}
+
+
+def _participant_pathway_summary(participant_id: str) -> list:
+    enrolments = _supabase_rest(
+        "anhi_pathway_enrolments", "GET",
+        query=urlencode({
+            "select": "pathway_enrolment_id,pathway_code,enrolment_date,eligibility_status,participation_status,status_effective_date,protocol_version",
+            "participant_id": f"eq.{participant_id}",
+            "order": "enrolment_date.asc",
+            "limit": "20",
+        }),
+        prefer="return=representation",
+    ) or []
+    result = []
+    for enrolment in enrolments:
+        followups = _supabase_rest(
+            "anhi_follow_up_schedule", "GET",
+            query=urlencode({
+                "select": "follow_up_id,follow_up_sequence,planned_due_date,follow_up_status,completed_visit_pathway_id,status_reason_code",
+                "pathway_enrolment_id": f"eq.{enrolment['pathway_enrolment_id']}",
+                "order": "planned_due_date.asc",
+                "limit": "100",
+            }),
+            prefer="return=representation",
+        ) or []
+        result.append({**enrolment, "follow_ups": followups})
+    return result
+
+
+def _participant_insert_account(participant: dict, registration_method: str, staff_code: Optional[str],
+                                verification_method: str, verification_status: str,
+                                activation_code: str, encrypted_contact: Optional[str] = None,
+                                contact_hmac: Optional[str] = None) -> dict:
+    account_rows = _supabase_rest(
+        "anhi_participant_accounts", "POST",
+        [{
+            "participant_id": participant["participant_id"],
+            "account_status": "pending_activation",
+            "registration_method": registration_method,
+            "registered_by_staff_code": staff_code,
+            "verification_method": verification_method,
+            "verification_status": verification_status,
+            "activation_code_hash": _participant_secret_hash("activation", activation_code, participant["participant_id"]),
+            "activation_expires_at": (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat(),
+        }],
+        prefer="return=representation",
+    ) or []
+    if not account_rows:
+        raise HTTPException(status_code=502, detail="Participant account could not be created.")
+    account = account_rows[0]
+    if encrypted_contact and contact_hmac:
+        try:
+            _supabase_rest(
+                "anhi_participant_contacts", "POST",
+                [{
+                    "participant_id": participant["participant_id"],
+                    "contact_type": "email",
+                    "encrypted_contact_value": encrypted_contact,
+                    "contact_lookup_hmac": contact_hmac,
+                    "is_primary": True,
+                    "verification_status": "verified" if verification_status == "verified" else "pending",
+                    "verified_at": _participant_now() if verification_status == "verified" else None,
+                }],
+                prefer="return=minimal",
+            )
+        except Exception:
+            _supabase_rest(
+                "anhi_participant_accounts", "DELETE",
+                query=urlencode({"account_id": f"eq.{account['account_id']}"}),
+                prefer="return=minimal",
+            )
+            raise
+    _participant_event(account["account_id"], "registration_created", "participant" if registration_method == "self_service" else "researcher",
+                       {"registration_method": registration_method, "verification_status": verification_status})
+    return account
+
+
+def _participant_issue_recovery(email: str, contact_row: dict) -> bool:
+    matches = _supabase_rest(
+        "anhi_participant_accounts", "GET",
+        query=urlencode({
+            "select": "account_id,participant_id,account_status",
+            "participant_id": f"eq.{contact_row['participant_id']}",
+            "account_status": "eq.active",
+            "limit": "1",
+        }),
+        prefer="return=representation",
+    ) or []
+    if len(matches) != 1:
+        return False
+    account = matches[0]
+    code = secrets.token_urlsafe(12)
+    _supabase_rest(
+        "anhi_participant_accounts", "PATCH",
+        {
+            "password_reset_code_hash": _participant_secret_hash("password-reset", code, account["account_id"]),
+            "password_reset_expires_at": (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat(),
+            "password_reset_attempts": 0,
+        },
+        query=urlencode({"account_id": f"eq.{account['account_id']}"}),
+        prefer="return=minimal",
+    )
+    participants = _supabase_rest(
+        "anhi_participants", "GET",
+        query=urlencode({"select": "participant_code", "participant_id": f"eq.{account['participant_id']}", "limit": "1"}),
+        prefer="return=representation",
+    ) or []
+    if not participants:
+        return False
+    sent = _send_anhrl_email(
+        email,
+        "ANHI participant account recovery",
+        "A password recovery was requested for your ANHI participant account.\n\n"
+        f"Participant ID: {participants[0]['participant_code']}\n"
+        f"One-time recovery code: {code}\n\n"
+        "This code expires in 30 minutes and can be used once. If you did not request this, you can ignore this message.",
+    )
+    if not sent:
+        _supabase_rest(
+            "anhi_participant_accounts", "PATCH",
+            {"password_reset_code_hash": None, "password_reset_expires_at": None},
+            query=urlencode({"account_id": f"eq.{account['account_id']}"}),
+            prefer="return=minimal",
+        )
+    else:
+        _participant_event(account["account_id"], "password_reset_requested", "system")
+    return sent
 
 
 @app.post("/auth/request-access")
