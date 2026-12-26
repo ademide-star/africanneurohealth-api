@@ -93,7 +93,7 @@ Use a cohort table because a participant may be enrolled in more than one approv
 
 **participant_cohort_memberships** should contain membership_id, participant_id, cohort_id, enrolment_date, eligibility_status, eligibility_rule_version, participation_status, status_effective_date, and source_cohort_reference.
 
-The participant remains one person in participants. Cohort membership records describe which study datasets the person belongs to. Follow-up schedules should be associated with the relevant cohort membership so that withdrawal or loss to follow-up from one study does not silently change the person's status in every other approved ANHI activity.
+The participant remains one person in participants. Cohort membership records describe which study datasets the person belongs to. participation_status should use a controlled list such as enrolled, active, completed, withdrawn, lost_to_follow_up, or deceased. Follow-up schedules should be associated with the relevant cohort membership so that withdrawal or loss to follow-up from one study does not silently change the person's status in every other approved ANHI activity.
 
 ### B2. participant_consents
 
@@ -114,6 +114,7 @@ One row for each actual assessment encounter.
 | membership_id | Optional or required cohort-membership link for a research visit; required when the visit belongs to a defined cohort |
 | visit_sequence | Sequence within that participant and cohort membership, such as 1, 2, 3 |
 | visit_date | Actual date the assessment took place |
+| age_at_visit_years / age_precision | Age on the visit date where the date of birth is not held in the restricted identity store; record whether exact or estimated |
 | assessment_type | baseline, follow_up, or unscheduled |
 | site_id | Site where this visit occurred; supports transfer between sites |
 | assessor_code | Coded staff identifier |
@@ -317,6 +318,13 @@ Required constraint: each participant can have only one split assignment within 
 The design should include an audit trail for creation, editing, correction, and locking of records. At minimum record table/entity, record identifier, action, timestamp, coded user/staff identifier, and correction reason. Corrections should be traceable; do not silently overwrite historical clinical values.
 
 For imported legacy datasets, retain source dataset, source participant reference, source record reference, import date, original variable name, original value, and transformation/mapping version. Preserve the original values or a reproducible source extract; do not overwrite them with harmonised values.
+
+
+### N. participant_source_links
+
+Use a dedicated mapping table when importing old datasets or merging approved research sources. Each row should contain participant_source_link_id, participant_id, source_dataset_code, source_participant_reference, source_cohort_reference, mapping_status, and verified_by/verified_at.
+
+Enforce uniqueness for source_dataset_code plus source_participant_reference. This prevents the same source person from being imported repeatedly as separate ANHI participants and allows several legacy source identifiers to point to one ANHI participant after a documented identity-resolution process. Keep source identifiers out of model features and public interfaces.
 
 ## 5. Machine-learning split and leakage controls
 
