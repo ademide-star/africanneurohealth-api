@@ -164,6 +164,9 @@ create table if not exists public.anhi_participant_contacts (
     is_primary boolean not null default false,
     verification_status text not null default 'pending'
         check (verification_status in ('pending', 'verified', 'failed', 'revoked')),
+    verification_code_hash text,
+    verification_expires_at timestamptz,
+    verification_attempts integer not null default 0 check (verification_attempts >= 0),
     verified_at timestamptz,
     created_at timestamptz not null default now(),
     updated_at timestamptz not null default now(),
