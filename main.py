@@ -1835,24 +1835,47 @@ def participant_email_contact_request(
 
     code = f"{secrets.randbelow(1000000):06d}"
     encrypted = _participant_encrypt_contact(email)
-    rows = _supabase_rest(
-        "anhi_participant_contacts", "POST",
-        [{
-            "participant_id": participant_id,
-            "contact_type": "email",
-            "encrypted_contact_value": encrypted,
-            "contact_lookup_hmac": contact_hmac,
-            "is_primary": False,
-            "verification_status": "pending",
-            "verification_code_hash": _participant_secret_hash("contact-email-otp", code, participant_id),
-            "verification_expires_at": (datetime.now(timezone.utc) + timedelta(minutes=15)).isoformat(),
-            "verification_attempts": 0,
-        }],
+    existing_pending = _supabase_rest(
+        "anhi_participant_contacts", "GET",
+        query=urlencode({
+            "select": "contact_id",
+            "participant_id": f"eq.{participant_id}",
+            "contact_type": "eq.email",
+            "contact_lookup_hmac": f"eq.{contact_hmac}",
+            "verification_status": "in.(pending,failed,revoked)",
+            "limit": "1",
+        }),
         prefer="return=representation",
     ) or []
+    verification_fields = {
+        "encrypted_contact_value": encrypted,
+        "verification_status": "pending",
+        "verification_code_hash": _participant_secret_hash("contact-email-otp", code, participant_id),
+        "verification_expires_at": (datetime.now(timezone.utc) + timedelta(minutes=15)).isoformat(),
+        "verification_attempts": 0,
+        "is_primary": False,
+    }
+    if existing_pending:
+        contact_id = existing_pending[0]["contact_id"]
+        rows = _supabase_rest(
+            "anhi_participant_contacts", "PATCH", verification_fields,
+            query=urlencode({"contact_id": f"eq.{contact_id}", "participant_id": f"eq.{participant_id}"}),
+            prefer="return=representation",
+        ) or []
+    else:
+        rows = _supabase_rest(
+            "anhi_participant_contacts", "POST",
+            [{
+                "participant_id": participant_id,
+                "contact_type": "email",
+                "contact_lookup_hmac": contact_hmac,
+                **verification_fields,
+            }],
+            prefer="return=representation",
+        ) or []
+        contact_id = rows[0]["contact_id"] if rows else None
     if not rows:
         raise HTTPException(status_code=502, detail="Email verification could not be started.")
-    contact_id = rows[0]["contact_id"]
     sent = _send_anhrl_email(
         email,
         "Verify your ANHI account email",
@@ -1876,7 +1899,7 @@ def participant_email_contact_verify(
 ):
     claims = _require_participant(authorization)
     participant_id = claims["participant_id"]
-    if not re.fullmatch(r"\\d{6}", payload.verification_code or ""):
+    if not re.fullmatch(r"\d{6}", payload.verification_code or ""):
         raise HTTPException(status_code=422, detail="Enter the six-digit verification code.")
     _participant_rate_limit("contact-confirm:" + participant_id, limit=8)
     contacts = _supabase_rest(
@@ -1911,7 +1934,7 @@ def participant_email_contact_verify(
     # Only one verified primary email may exist for an account.
     _supabase_rest(
         "anhi_participant_contacts", "PATCH",
-        {"is_primary": False},
+        {"is_primary": False, "verification_status": "revoked"},
         query=urlencode({
             "participant_id": f"eq.{participant_id}",
             "contact_type": "eq.email",
@@ -1936,7 +1959,7 @@ def participant_email_contact_verify(
         }),
         prefer="return=minimal",
     )
-    _participant_event(claims["account_id"], "activation_succeeded", "participant", {"contact_verified": "email"})
+    _participant_event(claims["account_id"], "contact_verified", "participant", {"contact_type": "email"})
     return {"verified": True, "message": "Your email is now verified and can be used for account recovery."}
 
 
@@ -1952,6 +1975,7 @@ def participant_recovery_request(payload: ParticipantRecoveryRequest):
             "contact_type": "eq.email",
             "contact_lookup_hmac": f"eq.{contact_hmac}",
             "verification_status": "eq.verified",
+            "is_primary": "eq.true",
             "limit": "2",
         }),
         prefer="return=representation",
@@ -1967,8 +1991,8 @@ def participant_recovery_confirm(payload: ParticipantRecoveryConfirm):
     email = _participant_normalize_email(payload.email)
     if len(payload.recovery_code or "") < 8:
         raise HTTPException(status_code=422, detail="Enter the recovery code from your email.")
-    password_hash = _participant_hash_password(payload.new_password)
     contact_hmac = _participant_contact_hmac(email)
+    _participant_rate_limit("recovery-confirm:" + contact_hmac, limit=8)
     contacts = _supabase_rest(
         "anhi_participant_contacts", "GET",
         query=urlencode({
@@ -1976,6 +2000,7 @@ def participant_recovery_confirm(payload: ParticipantRecoveryConfirm):
             "contact_type": "eq.email",
             "contact_lookup_hmac": f"eq.{contact_hmac}",
             "verification_status": "eq.verified",
+            "is_primary": "eq.true",
             "limit": "2",
         }),
         prefer="return=representation",
@@ -2016,6 +2041,7 @@ def participant_recovery_confirm(payload: ParticipantRecoveryConfirm):
             prefer="return=minimal",
         )
         raise HTTPException(status_code=400, detail="The recovery code is invalid or expired.")
+    password_hash = _participant_hash_password(payload.new_password)
     _supabase_rest(
         "anhi_participant_accounts", "PATCH",
         {
