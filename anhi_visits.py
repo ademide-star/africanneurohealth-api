@@ -399,5 +399,32 @@ def _visit_history(supabase_rest, participant_id, limit):
                 "limit": "5",
             }), prefer="return=representation"
         ) or []
-        output.append({**visit, "pathways": pathways})
+        assessments = supabase_rest(
+            "anhi_visit_assessment_payloads", "GET",
+            query=urlencode({
+                "select": "pathway_code,payload_schema_version,assessment_data,created_at",
+                "visit_id": f"eq.{visit['visit_id']}",
+                "limit": "5",
+            }), prefer="return=representation"
+        ) or []
+        bp = supabase_rest(
+            "anhi_blood_pressure_measurements", "GET",
+            query=urlencode({"select": "reading_number,systolic_mmhg,diastolic_mmhg,pulse_rate_bpm,measured_at", "visit_id": f"eq.{visit['visit_id']}", "order": "reading_number.asc", "limit": "10"}),
+            prefer="return=representation"
+        ) or []
+        glucose = supabase_rest(
+            "anhi_glucose_measurements", "GET",
+            query=urlencode({"select": "test_type,result_value,result_unit,measured_at", "visit_id": f"eq.{visit['visit_id']}", "limit": "10"}),
+            prefer="return=representation"
+        ) or []
+        cognitive = supabase_rest(
+            "anhi_cognitive_test_records", "GET",
+            query=urlencode({"select": "instrument_code,instrument_version,total_score,maximum_score,completion_status,administered_at", "visit_id": f"eq.{visit['visit_id']}", "limit": "20"}),
+            prefer="return=representation"
+        ) or []
+        output.append({
+            **visit, "pathways": pathways, "assessments": assessments,
+            "blood_pressure_readings": bp, "glucose_measurements": glucose,
+            "cognitive_tests": cognitive,
+        })
     return {"count": len(output), "visits": output}
