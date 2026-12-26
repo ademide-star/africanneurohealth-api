@@ -81,7 +81,7 @@ insert into public.anhi_participant_contacts (
     participant_id, contact_type, encrypted_contact_value,
     contact_lookup_hmac, verification_status, is_primary, verified_at
 ) values (
-    :'test_participant_id', 'phone', decode('01020304', 'hex'),
+    :'test_participant_id', 'email', decode('01020304', 'hex'),
     'test-hmac-fingerprint', 'verified', true, now()
 );
 
