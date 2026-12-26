@@ -1789,6 +1789,7 @@ def participant_staff_assisted_register(
         )
         raise
     return {
+        "participant_id": participant["participant_id"],
         "participant_code": participant_code,
         "activation_code": activation_code,
         "activation_expires_in": 86400,
@@ -2228,6 +2229,21 @@ def participant_update_profile(
 ):
     claims = _require_participant(authorization)
     participant_id = claims["participant_id"]
+    status = _protocol_collection_status()
+    if not status["collection_enabled"]:
+        raise HTTPException(status_code=423, detail=status["message"])
+    active_pathways = _supabase_rest(
+        "anhi_pathway_enrolments", "GET",
+        query=urlencode({
+            "select": "pathway_enrolment_id,pathway_code",
+            "participant_id": f"eq.{participant_id}",
+            "participation_status": "in.(enrolled,active)",
+            "limit": "10",
+        }),
+        prefer="return=representation",
+    ) or []
+    if not active_pathways:
+        raise HTTPException(status_code=403, detail="Complete documented consent and enrolment in at least one ANHI pathway before saving a research health profile.")
     profile_data = _participant_profile_scrub(payload.profile_data)
     current = _participant_current_profile(participant_id)
     now = _participant_now()
