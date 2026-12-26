@@ -26,24 +26,29 @@ The proposed tables below are additive. This specification does not alter or del
 
 The principal relationships are:
 
+- One participant can belong to one or more study cohorts through explicit cohort-membership records.
 - One participant has many visits.
-- One participant has many scheduled follow-up records, clinical outcomes, and referrals.
+- One cohort membership has its own follow-up schedule and participation status.
+- One participant has many clinical outcomes and referrals.
 - One actual visit can have multiple blood-pressure readings, glucose measurements, vascular risk-factor observations, cognitive test records, functional assessment records, caregiver reports, and referrals.
 - One cognitive test record can have multiple domain scores and, where permitted, item-level responses.
 - One participant belongs to one machine-learning split for a given dataset release. All visits and derived records for that participant inherit that split.
 
 Conceptually:
 
-    SITE 1 ─── many PARTICIPANTS 1 ─── many VISITS
-                                  │           ├── VASCULAR MEASUREMENTS
-                                  │           ├── COGNITIVE TEST RECORDS ─── DOMAIN SCORES
-                                  │           ├── FUNCTIONAL ASSESSMENTS
-                                  │           ├── CAREGIVER REPORTS
-                                  │           └── REFERRALS
-                                  ├── FOLLOW-UP SCHEDULE
+    SITE 1 ─── many PARTICIPANTS 1 ─── many COHORT MEMBERSHIPS ─── COHORT
+                                  │
+                                  ├── many VISITS
+                                  │      ├── VASCULAR MEASUREMENTS
+                                  │      ├── COGNITIVE TEST RECORDS ─── DOMAIN SCORES
+                                  │      ├── FUNCTIONAL ASSESSMENTS
+                                  │      ├── CAREGIVER REPORTS
+                                  │      └── REFERRALS
+                                  ├── FOLLOW-UP SCHEDULE (per cohort membership)
+                                  ├── CONSENT HISTORY
                                   ├── CLINICAL OUTCOMES
                                   ├── MODEL PREDICTIONS
-                                  └── DATASET SPLIT ASSIGNMENT
+                                  └── DATASET SPLIT ASSIGNMENT (per participant)
 
 ## 4. Core tables and required data
 
@@ -70,16 +75,33 @@ One row per enrolled person. This is the master record and must never be duplica
 |---|---|
 | participant_id | Persistent internal UUID primary key |
 | participant_code | Unique, human-readable coded identifier, generated without using the person's name, phone number, or date of birth |
-| site_id | Site where the person was enrolled |
-| cohort_code | Study or recruitment cohort |
-| enrolment_date | Date first enrolled |
-| participant_status | Active, withdrawn, lost_to_follow_up, or deceased |
-| status_effective_date | Date the current status took effect |
+| enrolment_site_id | Site where the person first entered the ANHI registry |
+| registry_status | Active, restricted, or deceased at the registry level |
+| status_effective_date | Date the registry status took effect |
 | age_at_enrolment or restricted date-of-birth field | Baseline age information, collected according to the approved protocol |
 | sex and other approved baseline descriptors | Stable participant descriptors, only where justified by the protocol |
 | created_at / updated_at | Record timestamps |
 
 The participant code is pseudonymous, not anonymous. Direct identifiers must not be embedded in it. Any name, phone number, address, next-of-kin details, or other re-identification key must be held in a separate, encrypted linkage store with more restrictive permissions. The research and analytics tables should use participant_id only.
+
+
+### B1. cohorts and participant_cohort_memberships
+
+Use a cohort table because a participant may be enrolled in more than one approved ANHI study or sub-study. Do not create a duplicate participant simply because the person joins another cohort.
+
+**cohorts** should contain cohort_id, cohort_code, cohort_name, protocol_version, eligibility_definition, recruitment_start/end dates, and status.
+
+**participant_cohort_memberships** should contain membership_id, participant_id, cohort_id, enrolment_date, eligibility_status, eligibility_rule_version, participation_status, status_effective_date, and source_cohort_reference.
+
+The participant remains one person in participants. Cohort membership records describe which study datasets the person belongs to. Follow-up schedules should be associated with the relevant cohort membership so that withdrawal or loss to follow-up from one study does not silently change the person's status in every other approved ANHI activity.
+
+### B2. participant_consents
+
+Consent is an auditable series of events, not a single checkbox that is overwritten.
+
+Each row should contain consent_id, participant_id, cohort_id or membership_id, consent_type (initial, re-consent, amendment, or withdrawal), consent_version, protocol_version, consent_date, consent_decision, approved data-use scopes, follow-up permission, data-sharing permission, withdrawal_effective_date where applicable, staff/witness code, and a restricted document reference.
+
+The signed consent document and any direct identifiers remain in the separately secured document/linkage store. The analytical tables should retain only the coded consent metadata needed to establish which activities and data uses are permitted. A withdrawal must create a new consent event and update the relevant cohort membership/follow-up status; it must not silently erase the historical consent trail.
 
 ### C. visits
 
@@ -89,7 +111,8 @@ One row for each actual assessment encounter.
 |---|---|
 | visit_id | Unique UUID primary key |
 | participant_id | Foreign key to participants |
-| visit_sequence | Sequence within that participant, such as 1, 2, 3 |
+| membership_id | Optional or required cohort-membership link for a research visit; required when the visit belongs to a defined cohort |
+| visit_sequence | Sequence within that participant and cohort membership, such as 1, 2, 3 |
 | visit_date | Actual date the assessment took place |
 | assessment_type | baseline, follow_up, or unscheduled |
 | site_id | Site where this visit occurred; supports transfer between sites |
@@ -102,7 +125,7 @@ Recommended constraints:
 
 - Every visit must reference exactly one existing participant.
 - visit_id is unique.
-- visit_sequence is unique within a participant.
+- visit_sequence is unique within the relevant participant/cohort-membership scope.
 - Only one baseline visit is allowed per participant unless a documented protocol exception is approved.
 - visit_date is the actual assessment date. It must not be populated with a planned date or data-entry date.
 - A participant can have many follow-up and unscheduled visits.
@@ -116,8 +139,8 @@ Tracks the planned follow-up cycle and its outcome, including missed visits wher
 | Field | Purpose |
 |---|---|
 | follow_up_id | Unique primary key |
-| participant_id | Participant being followed |
-| follow_up_sequence | Planned follow-up sequence |
+| membership_id | Cohort membership being followed |
+| follow_up_sequence | Planned follow-up sequence within that membership |
 | planned_due_date | Expected date or window for follow-up |
 | contact_date | Date follow-up contact or attempt occurred |
 | follow_up_status | scheduled, completed, missed, withdrawn, lost_to_follow_up, deceased, or rescheduled |
@@ -137,7 +160,7 @@ The status meanings must be applied consistently:
 
 A separate follow_up_attempts table is recommended if ANHI needs to record multiple calls, messages, home visits, or other contact attempts for one scheduled follow-up. It should store attempt date, method, outcome code, and staff code, not unnecessary personal details.
 
-The participant's current participant_status is a summary of their overall follow-up state. The follow_up_schedule table preserves the history of each planned follow-up cycle. These two concepts must not be collapsed into one field.
+The participant's registry_status describes the registry-level record. The cohort membership's participation_status describes participation in that specific study. The follow_up_schedule preserves the history of each planned follow-up cycle. These three concepts must not be collapsed into one field.
 
 ### E. vascular_assessments and measurements
 
