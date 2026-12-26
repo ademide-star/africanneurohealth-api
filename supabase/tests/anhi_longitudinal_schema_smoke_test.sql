@@ -37,8 +37,8 @@ insert into public.anhi_sites (site_code, site_name, country_code)
 values ('TEST-SITE', 'ANHI Disposable Test Site', 'NG')
 returning site_id as test_site_id \gset
 
-insert into public.anhi_cohorts (cohort_code, cohort_name, outcome_definition)
-values ('TEST-COHORT', 'ANHI Disposable Test Cohort', 'Smoke-test-only')
+insert into public.anhi_cohorts (cohort_code, cohort_name, protocol_version)
+values ('TEST-COHORT', 'ANHI Disposable Test Cohort', 'smoke-test-only')
 returning cohort_id as test_cohort_id \gset
 
 insert into public.anhi_participants (
