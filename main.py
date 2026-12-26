@@ -1091,13 +1091,13 @@ def _participant_encrypt_contact(email: str) -> str:
     encryption_key, _ = _participant_contact_keys()
     nonce = secrets.token_bytes(12)
     encrypted = AESGCM(encryption_key).encrypt(nonce, email.encode("utf-8"), b"ANHI-contact-v1")
-    return "\\\\x" + (b"ANHI1" + nonce + encrypted).hex()
+    return "\\x" + (b"ANHI1" + nonce + encrypted).hex()
 
 
 def _participant_decrypt_contact(value: str) -> str:
     encryption_key, _ = _participant_contact_keys()
     text = str(value or "")
-    if text.startswith("\\\\x"):
+    if text.startswith("\\x"):
         text = text[2:]
     raw = bytes.fromhex(text)
     if not raw.startswith(b"ANHI1") or len(raw) < 34:
@@ -1407,6 +1407,793 @@ def _participant_issue_recovery(email: str, contact_row: dict) -> bool:
     else:
         _participant_event(account["account_id"], "password_reset_requested", "system")
     return sent
+
+
+
+
+# ── Participant self-service and staff-assisted account lifecycle ───────
+
+@app.post("/participants/register/self")
+def participant_self_register(payload: ParticipantSelfRegistrationRequest):
+    email = _participant_normalize_email(payload.email)
+    pathways = sorted(set(str(x).strip().lower() for x in payload.requested_pathways))
+    if any(x not in _PARTICIPANT_ALLOWED_PATHWAYS for x in pathways):
+        raise HTTPException(status_code=422, detail="Choose Stroke Health, Cognitive Health, or both.")
+    contact_hmac = _participant_contact_hmac(email)
+    _participant_rate_limit("self-register:" + contact_hmac, limit=4)
+
+    existing = _supabase_rest(
+        "anhi_participant_contacts", "GET",
+        query=urlencode({
+            "select": "participant_id",
+            "contact_type": "eq.email",
+            "contact_lookup_hmac": f"eq.{contact_hmac}",
+            "verification_status": "eq.verified",
+            "limit": "2",
+        }),
+        prefer="return=representation",
+    ) or []
+    if existing:
+        # Avoid revealing account existence to the browser. Send guidance only
+        # to the mailbox that already passed verification.
+        _send_anhrl_email(
+            email,
+            "ANHI account already exists",
+            "An ANHI participant account is already associated with this email address. "
+            "Please sign in using your ANHI Participant ID or use the password recovery option. "
+            "Do not create a second participant record.",
+        )
+        return {"accepted": True, "message": "If this email can be used for ANHI registration, instructions have been sent."}
+
+    pending = _supabase_rest(
+        "anhi_participant_registration_requests", "GET",
+        query=urlencode({
+            "select": "registration_request_id,verification_expires_at",
+            "contact_lookup_hmac": f"eq.{contact_hmac}",
+            "request_status": "eq.pending_verification",
+            "expires_at": f"gt.{_participant_now()}",
+            "limit": "1",
+        }),
+        prefer="return=representation",
+    ) or []
+    if pending:
+        return {"accepted": True, "message": "A verification code has already been sent. Check your email or try again after it expires."}
+
+    request_id = str(uuid.uuid4())
+    code = f"{secrets.randbelow(1000000):06d}"
+    encrypted_contact = _participant_encrypt_contact(email)
+    request_row = {
+        "registration_request_id": request_id,
+        "registration_method": "self_service",
+        "verification_method": "email_otp",
+        "verification_status": "pending",
+        "duplicate_review_status": "pending",
+        "request_status": "pending_verification",
+        "contact_type": "email",
+        "encrypted_contact_value": encrypted_contact,
+        "contact_lookup_hmac": contact_hmac,
+        "verification_code_hash": _participant_secret_hash("registration-otp", code, request_id),
+        "verification_expires_at": (datetime.now(timezone.utc) + timedelta(minutes=15)).isoformat(),
+        "requested_pathways": pathways,
+        "expires_at": (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat(),
+    }
+    _supabase_rest("anhi_participant_registration_requests", "POST", [request_row], prefer="return=minimal")
+    sent = _send_anhrl_email(
+        email,
+        "Verify your ANHI participant registration",
+        "Your ANHI registration verification code is: "
+        f"{code}\n\nThis code expires in 15 minutes and can be used once. "
+        "Do not share it with anyone. Registration does not itself enrol you in a research study.",
+    )
+    if not sent:
+        _supabase_rest(
+            "anhi_participant_registration_requests", "DELETE",
+            query=urlencode({"registration_request_id": f"eq.{request_id}"}),
+            prefer="return=minimal",
+        )
+        raise HTTPException(status_code=503, detail="Verification email could not be sent. Please try again later.")
+    return {"accepted": True, "message": "Check your email for a one-time verification code."}
+
+
+@app.post("/participants/register/self/verify")
+def participant_self_register_verify(payload: ParticipantSelfRegistrationVerify):
+    email = _participant_normalize_email(payload.email)
+    if not re.fullmatch(r"\\d{6}", payload.verification_code or ""):
+        raise HTTPException(status_code=422, detail="Enter the six-digit verification code.")
+    contact_hmac = _participant_contact_hmac(email)
+    _participant_rate_limit("self-verify:" + contact_hmac, limit=8)
+    requests = _supabase_rest(
+        "anhi_participant_registration_requests", "GET",
+        query=urlencode({
+            "select": "registration_request_id,encrypted_contact_value,contact_lookup_hmac,verification_code_hash,verification_expires_at,verification_attempts,request_status,requested_pathways,site_id",
+            "contact_lookup_hmac": f"eq.{contact_hmac}",
+            "request_status": "eq.pending_verification",
+            "expires_at": f"gt.{_participant_now()}",
+            "limit": "1",
+        }),
+        prefer="return=representation",
+    ) or []
+    if not requests:
+        raise HTTPException(status_code=400, detail="The verification request is invalid or expired. Start registration again.")
+    request_row = requests[0]
+    attempts = int(request_row.get("verification_attempts") or 0) + 1
+    request_id = request_row["registration_request_id"]
+    _supabase_rest(
+        "anhi_participant_registration_requests", "PATCH",
+        {"verification_attempts": attempts},
+        query=urlencode({"registration_request_id": f"eq.{request_id}", "request_status": "eq.pending_verification"}),
+        prefer="return=minimal",
+    )
+    expected = _participant_secret_hash("registration-otp", payload.verification_code, request_id)
+    if attempts > 6 or not hmac.compare_digest(expected, str(request_row.get("verification_code_hash") or "")):
+        if attempts >= 6:
+            _supabase_rest(
+                "anhi_participant_registration_requests", "PATCH",
+                {"request_status": "expired", "verification_code_hash": None},
+                query=urlencode({"registration_request_id": f"eq.{request_id}"}),
+                prefer="return=minimal",
+            )
+        raise HTTPException(status_code=400, detail="The verification code is invalid or expired.")
+
+    # A concurrent or legacy registration may have claimed this email after
+    # the initial request. Do not create a duplicate person.
+    existing = _supabase_rest(
+        "anhi_participant_contacts", "GET",
+        query=urlencode({
+            "select": "participant_id",
+            "contact_type": "eq.email",
+            "contact_lookup_hmac": f"eq.{contact_hmac}",
+            "verification_status": "eq.verified",
+            "limit": "2",
+        }),
+        prefer="return=representation",
+    ) or []
+    if existing:
+        _supabase_rest(
+            "anhi_participant_registration_requests", "PATCH",
+            {"request_status": "rejected", "verification_code_hash": None},
+            query=urlencode({"registration_request_id": f"eq.{request_id}"}),
+            prefer="return=minimal",
+        )
+        return {"registered": False, "message": "An account already exists for this verified email. Please sign in or use password recovery."}
+
+    participant_code = _participant_create_code()
+    inserted = _supabase_rest(
+        "anhi_participants", "POST",
+        [{
+            "participant_code": participant_code,
+            "registry_status": "active",
+            "status_effective_date": datetime.now(timezone.utc).date().isoformat(),
+        }],
+        prefer="return=representation",
+    ) or []
+    if not inserted:
+        raise HTTPException(status_code=502, detail="Participant registration could not be completed.")
+    participant = inserted[0]
+    activation_code = _participant_new_activation_code()
+    try:
+        account = _participant_insert_account(
+            participant, "self_service", None, "email_otp", "verified",
+            activation_code,
+            encrypted_contact=request_row["encrypted_contact_value"],
+            contact_hmac=contact_hmac,
+        )
+        _supabase_rest(
+            "anhi_participant_registration_requests", "PATCH",
+            {
+                "request_status": "converted",
+                "verification_status": "verified",
+                "verification_code_hash": None,
+                "participant_id": participant["participant_id"],
+                "reviewed_at": _participant_now(),
+            },
+            query=urlencode({"registration_request_id": f"eq.{request_id}"}),
+            prefer="return=minimal",
+        )
+    except Exception:
+        _supabase_rest(
+            "anhi_participants", "DELETE",
+            query=urlencode({"participant_id": f"eq.{participant['participant_id']}"}),
+            prefer="return=minimal",
+        )
+        raise
+
+    # The activation code is returned only to the browser session that has
+    # just proved control of the email mailbox. It is one-time and short-lived.
+    return {
+        "registered": True,
+        "participant_code": participant_code,
+        "activation_code": activation_code,
+        "activation_expires_in": 86400,
+        "requested_pathways": request_row.get("requested_pathways") or [],
+        "message": "Save your ANHI Participant ID. Activate your account and create your password. Research pathway enrolment requires separate consent and approval.",
+    }
+
+
+@app.post("/research/participants/accounts")
+def participant_staff_assisted_register(
+    payload: ParticipantStaffRegistration,
+    authorization: Optional[str] = Header(default=None),
+):
+    status = _protocol_collection_status()
+    if not status["collection_enabled"]:
+        raise HTTPException(status_code=423, detail=status["message"])
+    researcher = _require_researcher(authorization)
+    if payload.age is not None and not 1 <= payload.age <= 120:
+        raise HTTPException(status_code=422, detail="Age must be between 1 and 120.")
+    pathways = sorted(set(str(x).strip().lower() for x in payload.requested_pathways))
+    if any(x not in _PARTICIPANT_ALLOWED_PATHWAYS for x in pathways):
+        raise HTTPException(status_code=422, detail="Pathway choices must be stroke and/or cognitive.")
+    participant_code = _participant_create_code()
+    participant_rows = _supabase_rest(
+        "anhi_participants", "POST",
+        [{
+            "participant_code": participant_code,
+            "registry_status": "active",
+            "status_effective_date": datetime.now(timezone.utc).date().isoformat(),
+            "age_at_enrolment": payload.age,
+            "age_precision": "estimated" if payload.age is not None else "unknown",
+            "sex": (payload.sex or "").strip()[:20] or None,
+        }],
+        prefer="return=representation",
+    ) or []
+    if not participant_rows:
+        raise HTTPException(status_code=502, detail="Participant registration could not be completed.")
+    participant = participant_rows[0]
+    activation_code = _participant_new_activation_code()
+    try:
+        account = _participant_insert_account(
+            participant, "staff_assisted", str(researcher.get("sub", "researcher"))[:120],
+            "site_worker_verified", "verified", activation_code,
+        )
+        _participant_event(
+            account["account_id"], "activation_sent", "researcher",
+            {"delivery_method": "secure_in_person_handover", "requested_pathways": pathways},
+        )
+    except Exception:
+        _supabase_rest(
+            "anhi_participants", "DELETE",
+            query=urlencode({"participant_id": f"eq.{participant['participant_id']}"}),
+            prefer="return=minimal",
+        )
+        raise
+    return {
+        "participant_code": participant_code,
+        "activation_code": activation_code,
+        "activation_expires_in": 86400,
+        "requested_pathways": pathways,
+        "message": "Give the participant their ID and one-time activation code through the approved private handover process. Do not ask for or record their permanent password.",
+    }
+
+
+@app.post("/participants/activate")
+def participant_activate(payload: ParticipantActivateRequest):
+    code = payload.participant_code.strip().upper()
+    if not re.fullmatch(r"ANH-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}", code):
+        raise HTTPException(status_code=401, detail="Participant ID or activation code is invalid.")
+    _participant_rate_limit("activate:" + code, limit=8)
+    participants = _supabase_rest(
+        "anhi_participants", "GET",
+        query=urlencode({"select": "participant_id,participant_code,registry_status", "participant_code": f"eq.{code}", "limit": "1"}),
+        prefer="return=representation",
+    ) or []
+    if not participants:
+        raise HTTPException(status_code=401, detail="Participant ID or activation code is invalid.")
+    participant = participants[0]
+    accounts = _supabase_rest(
+        "anhi_participant_accounts", "GET",
+        query=urlencode({
+            "select": "account_id,participant_id,account_status,activation_code_hash,activation_expires_at",
+            "participant_id": f"eq.{participant['participant_id']}",
+            "account_status": "eq.pending_activation",
+            "activation_expires_at": f"gt.{_participant_now()}",
+            "limit": "1",
+        }),
+        prefer="return=representation",
+    ) or []
+    if not accounts:
+        raise HTTPException(status_code=401, detail="Participant ID or activation code is invalid or expired.")
+    account = accounts[0]
+    expected = _participant_secret_hash("activation", payload.activation_code, participant["participant_id"])
+    if not hmac.compare_digest(expected, str(account.get("activation_code_hash") or "")):
+        raise HTTPException(status_code=401, detail="Participant ID or activation code is invalid or expired.")
+    password_hash = _participant_hash_password(payload.password)
+    _supabase_rest(
+        "anhi_participant_accounts", "PATCH",
+        {
+            "account_status": "active",
+            "password_hash": password_hash,
+            "password_hash_algorithm": "argon2id",
+            "activation_code_hash": None,
+            "activation_expires_at": None,
+            "activation_used_at": _participant_now(),
+            "activated_at": _participant_now(),
+            "password_changed_at": _participant_now(),
+            "failed_login_attempts": 0,
+            "locked_until": None,
+        },
+        query=urlencode({
+            "account_id": f"eq.{account['account_id']}",
+            "account_status": "eq.pending_activation",
+            "activation_code_hash": f"eq.{account['activation_code_hash']}",
+        }),
+        prefer="return=minimal",
+    )
+    _participant_event(account["account_id"], "activation_succeeded", "participant")
+    active_account = {**account, "account_status": "active"}
+    session = _participant_issue_session(active_account, participant)
+    return {
+        **session,
+        "participant": {"participant_code": participant["participant_code"]},
+        "message": "Your account is active. Your shared profile can now be saved and retrieved at future logins.",
+    }
+
+
+@app.post("/participants/login")
+def participant_login(payload: ParticipantLoginRequest):
+    code = payload.participant_code.strip().upper()
+    rate_key = "login:" + hashlib.sha256(code.encode("utf-8")).hexdigest()
+    _participant_rate_limit(rate_key, limit=12)
+    participants = _supabase_rest(
+        "anhi_participants", "GET",
+        query=urlencode({
+            "select": "participant_id,participant_code,registry_status",
+            "participant_code": f"eq.{code}",
+            "limit": "1",
+        }),
+        prefer="return=representation",
+    ) or []
+    if not participants:
+        raise HTTPException(status_code=401, detail="Invalid Participant ID or password.")
+    participant = participants[0]
+    accounts = _supabase_rest(
+        "anhi_participant_accounts", "GET",
+        query=urlencode({
+            "select": "account_id,participant_id,account_status,password_hash,password_hash_algorithm,failed_login_attempts,locked_until",
+            "participant_id": f"eq.{participant['participant_id']}",
+            "limit": "1",
+        }),
+        prefer="return=representation",
+    ) or []
+    if not accounts:
+        raise HTTPException(status_code=401, detail="Invalid Participant ID or password.")
+    account = accounts[0]
+    locked_until = account.get("locked_until")
+    if account.get("account_status") != "active" or participant.get("registry_status") in {"deceased", "closed"}:
+        raise HTTPException(status_code=401, detail="Invalid Participant ID or password.")
+    if locked_until:
+        try:
+            lock_time = datetime.fromisoformat(locked_until.replace("Z", "+00:00"))
+            if lock_time > datetime.now(timezone.utc):
+                raise HTTPException(status_code=423, detail="This account is temporarily locked. Use password recovery or try again later.")
+        except ValueError:
+            pass
+    valid = (
+        account.get("password_hash_algorithm") == "argon2id"
+        and _participant_verify_password(payload.password, account.get("password_hash") or "")
+    )
+    if not valid:
+        failures = int(account.get("failed_login_attempts") or 0) + 1
+        patch = {"failed_login_attempts": failures}
+        if failures >= 8:
+            patch["locked_until"] = (datetime.now(timezone.utc) + timedelta(minutes=15)).isoformat()
+        _supabase_rest(
+            "anhi_participant_accounts", "PATCH", patch,
+            query=urlencode({"account_id": f"eq.{account['account_id']}"}),
+            prefer="return=minimal",
+        )
+        _participant_event(account["account_id"], "login_failed", "participant", {"failure_count": failures})
+        raise HTTPException(status_code=401, detail="Invalid Participant ID or password.")
+    _supabase_rest(
+        "anhi_participant_accounts", "PATCH",
+        {"failed_login_attempts": 0, "locked_until": None, "last_login_at": _participant_now()},
+        query=urlencode({"account_id": f"eq.{account['account_id']}"}),
+        prefer="return=minimal",
+    )
+    _participant_event(account["account_id"], "login_succeeded", "participant")
+    session = _participant_issue_session(account, participant)
+    return {
+        **session,
+        "participant": {"participant_code": participant["participant_code"]},
+    }
+
+
+@app.post("/participants/recovery/request")
+def participant_recovery_request(payload: ParticipantRecoveryRequest):
+    email = _participant_normalize_email(payload.email)
+    contact_hmac = _participant_contact_hmac(email)
+    _participant_rate_limit("recovery:" + contact_hmac, limit=4)
+    contacts = _supabase_rest(
+        "anhi_participant_contacts", "GET",
+        query=urlencode({
+            "select": "participant_id,encrypted_contact_value",
+            "contact_type": "eq.email",
+            "contact_lookup_hmac": f"eq.{contact_hmac}",
+            "verification_status": "eq.verified",
+            "limit": "2",
+        }),
+        prefer="return=representation",
+    ) or []
+    if len(contacts) == 1:
+        _participant_issue_recovery(email, contacts[0])
+    # Same response whether or not an account exists, preventing enumeration.
+    return {"accepted": True, "message": "If a verified ANHI account is linked to this email, recovery instructions will be sent."}
+
+
+@app.post("/participants/recovery/confirm")
+def participant_recovery_confirm(payload: ParticipantRecoveryConfirm):
+    email = _participant_normalize_email(payload.email)
+    if len(payload.recovery_code or "") < 8:
+        raise HTTPException(status_code=422, detail="Enter the recovery code from your email.")
+    password_hash = _participant_hash_password(payload.new_password)
+    contact_hmac = _participant_contact_hmac(email)
+    contacts = _supabase_rest(
+        "anhi_participant_contacts", "GET",
+        query=urlencode({
+            "select": "participant_id",
+            "contact_type": "eq.email",
+            "contact_lookup_hmac": f"eq.{contact_hmac}",
+            "verification_status": "eq.verified",
+            "limit": "2",
+        }),
+        prefer="return=representation",
+    ) or []
+    if len(contacts) != 1:
+        raise HTTPException(status_code=400, detail="The recovery code is invalid or expired.")
+    accounts = _supabase_rest(
+        "anhi_participant_accounts", "GET",
+        query=urlencode({
+            "select": "account_id,password_reset_code_hash,password_reset_expires_at,password_reset_attempts,account_status",
+            "participant_id": f"eq.{contacts[0]['participant_id']}",
+            "account_status": "eq.active",
+            "limit": "1",
+        }),
+        prefer="return=representation",
+    ) or []
+    if not accounts:
+        raise HTTPException(status_code=400, detail="The recovery code is invalid or expired.")
+    account = accounts[0]
+    attempts = int(account.get("password_reset_attempts") or 0) + 1
+    expected = _participant_secret_hash("password-reset", payload.recovery_code, account["account_id"])
+    expiry = account.get("password_reset_expires_at")
+    try:
+        expires = datetime.fromisoformat(str(expiry).replace("Z", "+00:00"))
+    except Exception:
+        expires = datetime.fromtimestamp(0, timezone.utc)
+    valid = (
+        attempts <= 5
+        and expires > datetime.now(timezone.utc)
+        and bool(account.get("password_reset_code_hash"))
+        and hmac.compare_digest(expected, str(account.get("password_reset_code_hash") or ""))
+    )
+    if not valid:
+        _supabase_rest(
+            "anhi_participant_accounts", "PATCH",
+            {"password_reset_attempts": attempts},
+            query=urlencode({"account_id": f"eq.{account['account_id']}"}),
+            prefer="return=minimal",
+        )
+        raise HTTPException(status_code=400, detail="The recovery code is invalid or expired.")
+    _supabase_rest(
+        "anhi_participant_accounts", "PATCH",
+        {
+            "password_hash": password_hash,
+            "password_hash_algorithm": "argon2id",
+            "password_changed_at": _participant_now(),
+            "password_reset_code_hash": None,
+            "password_reset_expires_at": None,
+            "password_reset_attempts": 0,
+            "failed_login_attempts": 0,
+            "locked_until": None,
+        },
+        query=urlencode({"account_id": f"eq.{account['account_id']}"}),
+        prefer="return=minimal",
+    )
+    _supabase_rest(
+        "anhi_participant_sessions", "PATCH",
+        {"revoked_at": _participant_now(), "revoke_reason": "password_reset"},
+        query=urlencode({"account_id": f"eq.{account['account_id']}", "revoked_at": "is.null"}),
+        prefer="return=minimal",
+    )
+    _participant_event(account["account_id"], "password_reset_succeeded", "participant")
+    return {"reset": True, "message": "Your password has been changed. Sign in using your ANHI Participant ID and new password."}
+
+
+@app.get("/participants/me")
+def participant_me(authorization: Optional[str] = Header(default=None)):
+    participant_claims = _require_participant(authorization)
+    participant_id = participant_claims["participant_id"]
+    profile = _participant_current_profile(participant_id)
+    return {
+        "participant": {
+            "participant_id": participant_id,
+            "participant_code": participant_claims["participant"]["participant_code"],
+            "registry_status": participant_claims["participant"]["registry_status"],
+            "account_status": participant_claims["account"]["account_status"],
+        },
+        "profile": profile,
+        "pathways": _participant_pathway_summary(participant_id),
+    }
+
+
+@app.get("/participants/profile")
+def participant_get_profile(authorization: Optional[str] = Header(default=None)):
+    claims = _require_participant(authorization)
+    return {"profile": _participant_current_profile(claims["participant_id"])}
+
+
+@app.put("/participants/profile")
+def participant_update_profile(
+    payload: ParticipantProfileUpdate,
+    authorization: Optional[str] = Header(default=None),
+):
+    claims = _require_participant(authorization)
+    participant_id = claims["participant_id"]
+    profile_data = _participant_profile_scrub(payload.profile_data)
+    current = _participant_current_profile(participant_id)
+    now = _participant_now()
+    if current:
+        _supabase_rest(
+            "anhi_participant_profile_versions", "PATCH",
+            {"effective_to": now},
+            query=urlencode({"profile_version_id": f"eq.{current['profile_version_id']}", "effective_to": "is.null"}),
+            prefer="return=minimal",
+        )
+    new_version = {
+        "participant_id": participant_id,
+        "profile_schema_version": os.getenv("ANHI_PROFILE_SCHEMA_VERSION", "1.0")[:40],
+        "effective_from": now,
+        "profile_data": profile_data,
+        "updated_by_role": "participant",
+        "update_reason": (payload.update_reason or "Participant profile update")[:300],
+    }
+    try:
+        rows = _supabase_rest(
+            "anhi_participant_profile_versions", "POST", [new_version],
+            prefer="return=representation",
+        ) or []
+    except Exception:
+        if current:
+            _supabase_rest(
+                "anhi_participant_profile_versions", "PATCH",
+                {"effective_to": None},
+                query=urlencode({"profile_version_id": f"eq.{current['profile_version_id']}"}),
+                prefer="return=minimal",
+            )
+        raise
+    if not rows:
+        raise HTTPException(status_code=502, detail="Shared profile could not be saved.")
+    _supabase_rest(
+        "anhi_audit_events", "POST",
+        [{
+            "entity_table": "anhi_participant_profile_versions",
+            "entity_id": rows[0]["profile_version_id"],
+            "action": "insert",
+            "actor_role": "participant",
+            "actor_code": participant_id,
+            "reason": (payload.update_reason or "Participant profile update")[:300],
+        }],
+        prefer="return=minimal",
+    )
+    return {"saved": True, "profile": rows[0]}
+
+
+@app.get("/participants/pathways")
+def participant_get_pathways(authorization: Optional[str] = Header(default=None)):
+    claims = _require_participant(authorization)
+    return {"pathways": _participant_pathway_summary(claims["participant_id"])}
+
+
+@app.get("/participants/visits")
+def participant_get_visits(
+    authorization: Optional[str] = Header(default=None),
+    limit: int = 50,
+):
+    claims = _require_participant(authorization)
+    safe_limit = max(1, min(int(limit), 100))
+    visits = _supabase_rest(
+        "anhi_visits", "GET",
+        query=urlencode({
+            "select": "visit_id,visit_sequence,visit_date,visit_completion_status,site_id,created_at",
+            "participant_id": f"eq.{claims['participant_id']}",
+            "order": "visit_date.desc",
+            "limit": str(safe_limit),
+        }),
+        prefer="return=representation",
+    ) or []
+    output = []
+    for visit in visits:
+        pathways = _supabase_rest(
+            "anhi_visit_pathways", "GET",
+            query=urlencode({
+                "select": "pathway_code,pathway_assessment_type,pathway_completion_status,completed_at",
+                "visit_id": f"eq.{visit['visit_id']}",
+                "limit": "5",
+            }),
+            prefer="return=representation",
+        ) or []
+        output.append({**visit, "pathways": pathways})
+    return {"count": len(output), "visits": output}
+
+
+@app.post("/participants/logout")
+def participant_logout(authorization: Optional[str] = Header(default=None)):
+    claims = _require_participant(authorization)
+    session_hash = _participant_secret_hash("session-jti", str(claims["jti"]), str(claims["account_id"]))
+    _supabase_rest(
+        "anhi_participant_sessions", "PATCH",
+        {"revoked_at": _participant_now(), "revoke_reason": "participant_logout"},
+        query=urlencode({
+            "account_id": f"eq.{claims['account_id']}",
+            "token_jti_hash": f"eq.{session_hash}",
+            "revoked_at": "is.null",
+        }),
+        prefer="return=minimal",
+    )
+    return {"logged_out": True}
+
+
+@app.post("/research/participants/{participant_id}/enrol-pathway")
+def participant_research_enrol_pathway(
+    participant_id: str,
+    payload: ParticipantPathwayEnrolmentRequest,
+    authorization: Optional[str] = Header(default=None),
+):
+    status = _protocol_collection_status()
+    if not status["collection_enabled"]:
+        raise HTTPException(status_code=423, detail=status["message"])
+    researcher = _require_researcher(authorization)
+    pathway = payload.pathway_code.strip().lower()
+    if pathway not in _PARTICIPANT_ALLOWED_PATHWAYS:
+        raise HTTPException(status_code=422, detail="Pathway must be stroke or cognitive.")
+    if not payload.consent_confirmed or not payload.follow_up_permission:
+        raise HTTPException(status_code=403, detail="Documented consent and follow-up permission are required before pathway enrolment.")
+    expected_consent = os.getenv("STUDY_CONSENT_VERSION", "").strip()
+    expected_protocol = os.getenv("STUDY_PROTOCOL_VERSION", "").strip()
+    if not expected_consent or payload.consent_version.strip() != expected_consent:
+        raise HTTPException(status_code=422, detail="Consent version does not match the approved backend configuration.")
+    participant_rows = _supabase_rest(
+        "anhi_participants", "GET",
+        query=urlencode({"select": "participant_id", "participant_id": f"eq.{participant_id}", "registry_status": "eq.active", "limit": "1"}),
+        prefer="return=representation",
+    ) or []
+    if not participant_rows:
+        raise HTTPException(status_code=404, detail="Active participant was not found.")
+    existing = _supabase_rest(
+        "anhi_pathway_enrolments", "GET",
+        query=urlencode({
+            "select": "pathway_enrolment_id",
+            "participant_id": f"eq.{participant_id}",
+            "pathway_code": f"eq.{pathway}",
+            "participation_status": "in.(enrolled,active,suspended)",
+            "limit": "1",
+        }),
+        prefer="return=representation",
+    ) or []
+    if existing:
+        raise HTTPException(status_code=409, detail="This participant is already enrolled in that pathway.")
+    membership_id = None
+    if payload.cohort_id:
+        membership_rows = _supabase_rest(
+            "anhi_participant_cohort_memberships", "GET",
+            query=urlencode({
+                "select": "membership_id",
+                "participant_id": f"eq.{participant_id}",
+                "cohort_id": f"eq.{payload.cohort_id}",
+                "limit": "1",
+            }),
+            prefer="return=representation",
+        ) or []
+        if membership_rows:
+            membership_id = membership_rows[0]["membership_id"]
+        else:
+            members = _supabase_rest(
+                "anhi_participant_cohort_memberships", "POST",
+                [{
+                    "participant_id": participant_id,
+                    "cohort_id": payload.cohort_id,
+                    "eligibility_status": "eligible",
+                    "eligibility_rule_version": expected_protocol,
+                    "participation_status": "active",
+                    "source_cohort_reference": "staff_enrolment",
+                }],
+                prefer="return=representation",
+            ) or []
+            if not members:
+                raise HTTPException(status_code=502, detail="Cohort membership could not be created.")
+            membership_id = members[0]["membership_id"]
+    consent_date = payload.consent_date or datetime.now(timezone.utc).date().isoformat()
+    try:
+        date.fromisoformat(consent_date)
+    except Exception:
+        raise HTTPException(status_code=422, detail="Consent date must use YYYY-MM-DD.")
+    consent_rows = _supabase_rest(
+        "anhi_participant_consents", "POST",
+        [{
+            "participant_id": participant_id,
+            "membership_id": membership_id,
+            "consent_type": "initial",
+            "consent_version": expected_consent,
+            "protocol_version": expected_protocol,
+            "consent_date": consent_date,
+            "consent_decision": "granted",
+            "approved_data_use_scopes": payload.approved_data_use_scopes,
+            "follow_up_permission": True,
+            "data_sharing_permission": bool(payload.data_sharing_permission),
+            "staff_witness_code": str(researcher.get("sub", "researcher"))[:120],
+        }],
+        prefer="return=representation",
+    ) or []
+    if not consent_rows:
+        raise HTTPException(status_code=502, detail="Consent history could not be recorded.")
+    enrolments = _supabase_rest(
+        "anhi_pathway_enrolments", "POST",
+        [{
+            "participant_id": participant_id,
+            "membership_id": membership_id,
+            "pathway_code": pathway,
+            "enrolment_date": datetime.now(timezone.utc).date().isoformat(),
+            "eligibility_status": "eligible",
+            "protocol_version": expected_protocol,
+            "participation_status": "active",
+            "enrolment_source": "staff_assisted",
+        }],
+        prefer="return=representation",
+    ) or []
+    if not enrolments:
+        _supabase_rest(
+            "anhi_participant_consents", "DELETE",
+            query=urlencode({"consent_id": f"eq.{consent_rows[0]['consent_id']}"}),
+            prefer="return=minimal",
+        )
+        raise HTTPException(status_code=502, detail="Pathway enrolment could not be completed.")
+    return {"enrolled": True, "pathway": pathway, "pathway_enrolment": enrolments[0]}
+
+
+@app.post("/research/pathways/{pathway_enrolment_id}/follow-ups")
+def participant_schedule_follow_up(
+    pathway_enrolment_id: str,
+    payload: ParticipantFollowUpScheduleRequest,
+    authorization: Optional[str] = Header(default=None),
+):
+    status = _protocol_collection_status()
+    if not status["collection_enabled"]:
+        raise HTTPException(status_code=423, detail=status["message"])
+    researcher = _require_researcher(authorization)
+    if payload.follow_up_sequence < 1 or payload.follow_up_sequence > 100:
+        raise HTTPException(status_code=422, detail="Follow-up sequence must be between 1 and 100.")
+    try:
+        due = date.fromisoformat(payload.planned_due_date)
+    except Exception:
+        raise HTTPException(status_code=422, detail="Due date must use YYYY-MM-DD.")
+    if due < datetime.now(timezone.utc).date():
+        raise HTTPException(status_code=422, detail="A new follow-up due date cannot be in the past.")
+    enrolments = _supabase_rest(
+        "anhi_pathway_enrolments", "GET",
+        query=urlencode({
+            "select": "pathway_enrolment_id,participation_status",
+            "pathway_enrolment_id": f"eq.{pathway_enrolment_id}",
+            "participation_status": "in.(enrolled,active)",
+            "limit": "1",
+        }),
+        prefer="return=representation",
+    ) or []
+    if not enrolments:
+        raise HTTPException(status_code=404, detail="Active Stroke/Cognitive pathway enrolment was not found.")
+    rows = _supabase_rest(
+        "anhi_follow_up_schedule", "POST",
+        [{
+            "pathway_enrolment_id": pathway_enrolment_id,
+            "follow_up_sequence": payload.follow_up_sequence,
+            "planned_due_date": due.isoformat(),
+            "follow_up_status": "scheduled",
+            "recorded_by_staff_code": str(researcher.get("sub", "researcher"))[:120],
+        }],
+        prefer="return=representation",
+    ) or []
+    if not rows:
+        raise HTTPException(status_code=502, detail="Follow-up could not be scheduled.")
+    return {"scheduled": True, "follow_up": rows[0]}
 
 
 @app.post("/auth/request-access")
