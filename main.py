@@ -1383,7 +1383,7 @@ def _participant_issue_recovery(email: str, contact_row: dict) -> bool:
         query=urlencode({
             "select": "account_id,participant_id,account_status",
             "participant_id": f"eq.{contact_row['participant_id']}",
-            "account_status": "eq.active",
+            "account_status": "in.(active,locked)",
             "limit": "1",
         }),
         prefer="return=representation",
@@ -2048,7 +2048,7 @@ def participant_recovery_confirm(payload: ParticipantRecoveryConfirm):
         query=urlencode({
             "select": "account_id,password_reset_code_hash,password_reset_expires_at,password_reset_attempts,account_status",
             "participant_id": f"eq.{contacts[0]['participant_id']}",
-            "account_status": "eq.active",
+            "account_status": "in.(active,locked)",
             "limit": "1",
         }),
         prefer="return=representation",
@@ -2081,6 +2081,7 @@ def participant_recovery_confirm(payload: ParticipantRecoveryConfirm):
     reset = _supabase_rest(
         "anhi_participant_accounts", "PATCH",
         {
+            "account_status": "active",
             "password_hash": password_hash,
             "password_hash_algorithm": "argon2id",
             "password_changed_at": _participant_now(),
@@ -2287,7 +2288,7 @@ def participant_staff_issue_credential_code(
         event_type = "activation_sent"
         action = "activate"
         expires_in = 86400
-    elif account["account_status"] == "active":
+    elif account["account_status"] in {"active", "locked"}:
         _supabase_rest(
             "anhi_participant_accounts", "PATCH",
             {
@@ -2338,7 +2339,7 @@ def participant_staff_recovery_confirm(payload: ParticipantStaffRecoveryConfirm)
         query=urlencode({
             "select": "account_id,password_reset_code_hash,password_reset_expires_at,password_reset_attempts,account_status",
             "participant_id": f"eq.{participant['participant_id']}",
-            "account_status": "eq.active",
+            "account_status": "in.(active,locked)",
             "limit": "1",
         }),
         prefer="return=representation",
