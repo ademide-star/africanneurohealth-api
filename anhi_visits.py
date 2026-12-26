@@ -54,9 +54,11 @@ def _clean_payload(value, depth=0):
             cleaned = _clean_payload(item, depth + 1)
             if cleaned is not None:
                 result[str(key)[:100]] = cleaned
-        return result
+        return result or None
     if isinstance(value, (list, tuple)):
-        return [_clean_payload(item, depth + 1) for item in value[:500]]
+        cleaned_list = [_clean_payload(item, depth + 1) for item in value[:500]]
+        cleaned_list = [item for item in cleaned_list if item is not None]
+        return cleaned_list or None
     if isinstance(value, str):
         return value[:2000]
     if isinstance(value, bool) or isinstance(value, int):
