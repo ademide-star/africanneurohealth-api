@@ -941,6 +941,18 @@ class ParticipantRecoveryConfirm(BaseModel):
     recovery_code: str
     new_password: str
 
+class ParticipantStaffCredentialIssue(BaseModel):
+    identity_verified: bool
+    verification_method: str
+    reason: str
+
+
+class ParticipantStaffRecoveryConfirm(BaseModel):
+    participant_code: str
+    recovery_code: str
+    new_password: str
+
+
 
 class ParticipantPathwayEnrolmentRequest(BaseModel):
     pathway_code: str
@@ -974,7 +986,6 @@ class ParticipantStaffRegistration(BaseModel):
     age: Optional[int] = None
     sex: Optional[str] = None
     site_id: Optional[str] = None
-    email: Optional[str] = None
     requested_pathways: list[str] = Field(default_factory=list)
 
 
@@ -1730,7 +1741,7 @@ def participant_activate(payload: ParticipantActivateRequest):
     if not hmac.compare_digest(expected, str(account.get("activation_code_hash") or "")):
         raise HTTPException(status_code=401, detail="Participant ID or activation code is invalid or expired.")
     password_hash = _participant_hash_password(payload.password)
-    _supabase_rest(
+    activated = _supabase_rest(
         "anhi_participant_accounts", "PATCH",
         {
             "account_status": "active",
@@ -1749,8 +1760,10 @@ def participant_activate(payload: ParticipantActivateRequest):
             "account_status": "eq.pending_activation",
             "activation_code_hash": f"eq.{account['activation_code_hash']}",
         }),
-        prefer="return=minimal",
-    )
+        prefer="return=representation",
+    ) or []
+    if not activated:
+        raise HTTPException(status_code=409, detail="This activation code has already been used. Please sign in or request a new code.")
     _participant_event(account["account_id"], "activation_succeeded", "participant")
     active_account = {**account, "account_status": "active"}
     session = _participant_issue_session(active_account, participant)
@@ -2065,7 +2078,7 @@ def participant_recovery_confirm(payload: ParticipantRecoveryConfirm):
         )
         raise HTTPException(status_code=400, detail="The recovery code is invalid or expired.")
     password_hash = _participant_hash_password(payload.new_password)
-    _supabase_rest(
+    reset = _supabase_rest(
         "anhi_participant_accounts", "PATCH",
         {
             "password_hash": password_hash,
@@ -2077,9 +2090,15 @@ def participant_recovery_confirm(payload: ParticipantRecoveryConfirm):
             "failed_login_attempts": 0,
             "locked_until": None,
         },
-        query=urlencode({"account_id": f"eq.{account['account_id']}"}),
-        prefer="return=minimal",
-    )
+        query=urlencode({
+            "account_id": f"eq.{account['account_id']}",
+            "password_reset_code_hash": f"eq.{account['password_reset_code_hash']}",
+            "password_reset_expires_at": f"gt.{_participant_now()}",
+        }),
+        prefer="return=representation",
+    ) or []
+    if not reset:
+        raise HTTPException(status_code=400, detail="The recovery code has already been used or expired.")
     _supabase_rest(
         "anhi_participant_sessions", "PATCH",
         {"revoked_at": _participant_now(), "revoke_reason": "password_reset"},
@@ -2222,6 +2241,161 @@ def participant_logout(authorization: Optional[str] = Header(default=None)):
         prefer="return=minimal",
     )
     return {"logged_out": True}
+
+
+@app.post("/research/participants/{participant_id}/credential-code")
+def participant_staff_issue_credential_code(
+    participant_id: str,
+    payload: ParticipantStaffCredentialIssue,
+    authorization: Optional[str] = Header(default=None),
+):
+    researcher = _require_researcher(authorization)
+    if not payload.identity_verified:
+        raise HTTPException(status_code=403, detail="The participant's identity must be verified before credential recovery.")
+    method = payload.verification_method.strip().lower()
+    if method not in {"in_person", "approved_document_check", "existing_site_record", "other_approved"}:
+        raise HTTPException(status_code=422, detail="Choose an approved identity-verification method.")
+    reason = payload.reason.strip()[:300]
+    if len(reason) < 10:
+        raise HTTPException(status_code=422, detail="Record a brief reason for the credential issue.")
+    participants = _supabase_rest(
+        "anhi_participants", "GET",
+        query=urlencode({"select": "participant_id,participant_code,registry_status", "participant_id": f"eq.{participant_id}", "limit": "1"}),
+        prefer="return=representation",
+    ) or []
+    accounts = _supabase_rest(
+        "anhi_participant_accounts", "GET",
+        query=urlencode({"select": "account_id,account_status", "participant_id": f"eq.{participant_id}", "limit": "1"}),
+        prefer="return=representation",
+    ) or []
+    if not participants or not accounts:
+        raise HTTPException(status_code=404, detail="Participant account was not found.")
+    participant = participants[0]
+    account = accounts[0]
+    code = _participant_new_activation_code()
+    if account["account_status"] == "pending_activation":
+        _supabase_rest(
+            "anhi_participant_accounts", "PATCH",
+            {
+                "activation_code_hash": _participant_secret_hash("activation", code, participant_id),
+                "activation_expires_at": (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat(),
+                "activation_used_at": None,
+            },
+            query=urlencode({"account_id": f"eq.{account['account_id']}", "account_status": "eq.pending_activation"}),
+            prefer="return=minimal",
+        )
+        event_type = "activation_sent"
+        action = "activate"
+        expires_in = 86400
+    elif account["account_status"] == "active":
+        _supabase_rest(
+            "anhi_participant_accounts", "PATCH",
+            {
+                "password_reset_code_hash": _participant_secret_hash("password-reset", code, account["account_id"]),
+                "password_reset_expires_at": (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat(),
+                "password_reset_attempts": 0,
+            },
+            query=urlencode({"account_id": f"eq.{account['account_id']}", "account_status": "eq.active"}),
+            prefer="return=minimal",
+        )
+        event_type = "password_reset_requested"
+        action = "reset_password"
+        expires_in = 1800
+    else:
+        raise HTTPException(status_code=423, detail="This participant account cannot receive a recovery code.")
+    _participant_event(
+        account["account_id"], event_type, "researcher",
+        {
+            "identity_verification_method": method,
+            "issued_by_staff_code": str(researcher.get("sub", "researcher"))[:120],
+            "reason": reason,
+            "credential_action": action,
+        },
+    )
+    return {
+        "participant_code": participant["participant_code"],
+        "credential_action": action,
+        "one_time_code": code,
+        "expires_in": expires_in,
+        "handover_instruction": "Give the code privately to the identity-verified participant. Never ask them to disclose their permanent password.",
+    }
+
+
+@app.post("/participants/recovery/staff-confirm")
+def participant_staff_recovery_confirm(payload: ParticipantStaffRecoveryConfirm):
+    code = payload.participant_code.strip().upper()
+    _participant_rate_limit("staff-recovery:" + hashlib.sha256(code.encode("utf-8")).hexdigest(), limit=8)
+    participants = _supabase_rest(
+        "anhi_participants", "GET",
+        query=urlencode({"select": "participant_id,participant_code", "participant_code": f"eq.{code}", "limit": "1"}),
+        prefer="return=representation",
+    ) or []
+    if not participants:
+        raise HTTPException(status_code=400, detail="The participant ID or recovery code is invalid or expired.")
+    participant = participants[0]
+    accounts = _supabase_rest(
+        "anhi_participant_accounts", "GET",
+        query=urlencode({
+            "select": "account_id,password_reset_code_hash,password_reset_expires_at,password_reset_attempts,account_status",
+            "participant_id": f"eq.{participant['participant_id']}",
+            "account_status": "eq.active",
+            "limit": "1",
+        }),
+        prefer="return=representation",
+    ) or []
+    if not accounts:
+        raise HTTPException(status_code=400, detail="The participant ID or recovery code is invalid or expired.")
+    account = accounts[0]
+    attempts = int(account.get("password_reset_attempts") or 0) + 1
+    expected = _participant_secret_hash("password-reset", payload.recovery_code, account["account_id"])
+    try:
+        expiry = datetime.fromisoformat(str(account.get("password_reset_expires_at")).replace("Z", "+00:00"))
+    except Exception:
+        expiry = datetime.fromtimestamp(0, timezone.utc)
+    valid = (
+        attempts <= 5
+        and expiry > datetime.now(timezone.utc)
+        and bool(account.get("password_reset_code_hash"))
+        and hmac.compare_digest(expected, str(account.get("password_reset_code_hash") or ""))
+    )
+    if not valid:
+        _supabase_rest(
+            "anhi_participant_accounts", "PATCH",
+            {"password_reset_attempts": attempts},
+            query=urlencode({"account_id": f"eq.{account['account_id']}"}),
+            prefer="return=minimal",
+        )
+        raise HTTPException(status_code=400, detail="The participant ID or recovery code is invalid or expired.")
+    password_hash = _participant_hash_password(payload.new_password)
+    updated = _supabase_rest(
+        "anhi_participant_accounts", "PATCH",
+        {
+            "password_hash": password_hash,
+            "password_hash_algorithm": "argon2id",
+            "password_changed_at": _participant_now(),
+            "password_reset_code_hash": None,
+            "password_reset_expires_at": None,
+            "password_reset_attempts": 0,
+            "failed_login_attempts": 0,
+            "locked_until": None,
+        },
+        query=urlencode({
+            "account_id": f"eq.{account['account_id']}",
+            "password_reset_code_hash": f"eq.{account['password_reset_code_hash']}",
+            "password_reset_expires_at": f"gt.{_participant_now()}",
+        }),
+        prefer="return=representation",
+    ) or []
+    if not updated:
+        raise HTTPException(status_code=400, detail="The recovery code has already been used or expired.")
+    _supabase_rest(
+        "anhi_participant_sessions", "PATCH",
+        {"revoked_at": _participant_now(), "revoke_reason": "staff_assisted_password_reset"},
+        query=urlencode({"account_id": f"eq.{account['account_id']}", "revoked_at": "is.null"}),
+        prefer="return=minimal",
+    )
+    _participant_event(account["account_id"], "password_reset_succeeded", "participant", {"recovery_method": "staff_assisted"})
+    return {"reset": True, "message": "Your password has been changed. Sign in with your ANHI Participant ID and new password."}
 
 
 @app.post("/research/participants/{participant_id}/enrol-pathway")
