@@ -227,7 +227,7 @@ create table if not exists public.anhi_participant_account_events (
         check (event_type in (
             'registration_created', 'activation_sent', 'activation_succeeded',
             'activation_failed', 'login_succeeded', 'login_failed',
-            'password_reset_requested', 'password_reset_succeeded',
+            'password_reset_requested', 'password_reset_succeeded', 'contact_verified',
             'account_locked', 'account_unlocked', 'account_disabled'
         )),
     occurred_at timestamptz not null default now(),
