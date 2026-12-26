@@ -903,7 +903,6 @@ class ParticipantStaffRegistration(BaseModel):
     age: Optional[int] = None
     sex: Optional[str] = None
     site_id: Optional[str] = None
-    email: Optional[str] = None
     requested_pathways: list[str] = Field(default_factory=list)
 
 
@@ -921,6 +920,15 @@ class ParticipantLoginRequest(BaseModel):
 class ParticipantProfileUpdate(BaseModel):
     profile_data: dict
     update_reason: Optional[str] = None
+
+
+class ParticipantEmailContactRequest(BaseModel):
+    email: str
+
+
+class ParticipantEmailContactVerify(BaseModel):
+    contact_id: str
+    verification_code: str
 
 
 class ParticipantRecoveryRequest(BaseModel):
@@ -1797,6 +1805,139 @@ def participant_login(payload: ParticipantLoginRequest):
         **session,
         "participant": {"participant_code": participant["participant_code"]},
     }
+
+
+@app.post("/participants/contact/email/request")
+def participant_email_contact_request(
+    payload: ParticipantEmailContactRequest,
+    authorization: Optional[str] = Header(default=None),
+):
+    claims = _require_participant(authorization)
+    participant_id = claims["participant_id"]
+    email = _participant_normalize_email(payload.email)
+    contact_hmac = _participant_contact_hmac(email)
+    _participant_rate_limit("contact-verify:" + contact_hmac, limit=4)
+    duplicates = _supabase_rest(
+        "anhi_participant_contacts", "GET",
+        query=urlencode({
+            "select": "contact_id,participant_id,verification_status",
+            "contact_type": "eq.email",
+            "contact_lookup_hmac": f"eq.{contact_hmac}",
+            "verification_status": "eq.verified",
+            "limit": "2",
+        }),
+        prefer="return=representation",
+    ) or []
+    if any(row.get("participant_id") != participant_id for row in duplicates):
+        raise HTTPException(status_code=409, detail="This email is already linked to another ANHI participant. Contact the ANHI support team for identity review.")
+    if any(row.get("participant_id") == participant_id for row in duplicates):
+        return {"accepted": True, "message": "This email is already verified on your account."}
+
+    code = f"{secrets.randbelow(1000000):06d}"
+    encrypted = _participant_encrypt_contact(email)
+    rows = _supabase_rest(
+        "anhi_participant_contacts", "POST",
+        [{
+            "participant_id": participant_id,
+            "contact_type": "email",
+            "encrypted_contact_value": encrypted,
+            "contact_lookup_hmac": contact_hmac,
+            "is_primary": False,
+            "verification_status": "pending",
+            "verification_code_hash": _participant_secret_hash("contact-email-otp", code, participant_id),
+            "verification_expires_at": (datetime.now(timezone.utc) + timedelta(minutes=15)).isoformat(),
+            "verification_attempts": 0,
+        }],
+        prefer="return=representation",
+    ) or []
+    if not rows:
+        raise HTTPException(status_code=502, detail="Email verification could not be started.")
+    contact_id = rows[0]["contact_id"]
+    sent = _send_anhrl_email(
+        email,
+        "Verify your ANHI account email",
+        f"Your ANHI email verification code is: {code}\n\n"
+        "This code expires in 15 minutes. Enter it in your signed-in ANHI account to verify this email.",
+    )
+    if not sent:
+        _supabase_rest(
+            "anhi_participant_contacts", "DELETE",
+            query=urlencode({"contact_id": f"eq.{contact_id}", "participant_id": f"eq.{participant_id}"}),
+            prefer="return=minimal",
+        )
+        raise HTTPException(status_code=503, detail="Verification email could not be sent. Please try again later.")
+    return {"accepted": True, "contact_id": contact_id, "message": "A verification code has been sent to that email address."}
+
+
+@app.post("/participants/contact/email/verify")
+def participant_email_contact_verify(
+    payload: ParticipantEmailContactVerify,
+    authorization: Optional[str] = Header(default=None),
+):
+    claims = _require_participant(authorization)
+    participant_id = claims["participant_id"]
+    if not re.fullmatch(r"\\d{6}", payload.verification_code or ""):
+        raise HTTPException(status_code=422, detail="Enter the six-digit verification code.")
+    _participant_rate_limit("contact-confirm:" + participant_id, limit=8)
+    contacts = _supabase_rest(
+        "anhi_participant_contacts", "GET",
+        query=urlencode({
+            "select": "contact_id,contact_lookup_hmac,verification_code_hash,verification_expires_at,verification_attempts,verification_status",
+            "contact_id": f"eq.{payload.contact_id}",
+            "participant_id": f"eq.{participant_id}",
+            "verification_status": "eq.pending",
+            "verification_expires_at": f"gt.{_participant_now()}",
+            "limit": "1",
+        }),
+        prefer="return=representation",
+    ) or []
+    if not contacts:
+        raise HTTPException(status_code=400, detail="The verification code is invalid or expired.")
+    contact = contacts[0]
+    attempts = int(contact.get("verification_attempts") or 0) + 1
+    expected = _participant_secret_hash("contact-email-otp", payload.verification_code, participant_id)
+    if attempts > 6 or not hmac.compare_digest(expected, str(contact.get("verification_code_hash") or "")):
+        _supabase_rest(
+            "anhi_participant_contacts", "PATCH",
+            {
+                "verification_attempts": attempts,
+                "verification_status": "failed" if attempts >= 6 else "pending",
+                "verification_code_hash": None if attempts >= 6 else contact.get("verification_code_hash"),
+            },
+            query=urlencode({"contact_id": f"eq.{payload.contact_id}", "participant_id": f"eq.{participant_id}"}),
+            prefer="return=minimal",
+        )
+        raise HTTPException(status_code=400, detail="The verification code is invalid or expired.")
+    # Only one verified primary email may exist for an account.
+    _supabase_rest(
+        "anhi_participant_contacts", "PATCH",
+        {"is_primary": False},
+        query=urlencode({
+            "participant_id": f"eq.{participant_id}",
+            "contact_type": "eq.email",
+            "verification_status": "eq.verified",
+            "is_primary": "eq.true",
+        }),
+        prefer="return=minimal",
+    )
+    _supabase_rest(
+        "anhi_participant_contacts", "PATCH",
+        {
+            "verification_status": "verified",
+            "verification_code_hash": None,
+            "verification_expires_at": None,
+            "verified_at": _participant_now(),
+            "is_primary": True,
+        },
+        query=urlencode({
+            "contact_id": f"eq.{payload.contact_id}",
+            "participant_id": f"eq.{participant_id}",
+            "verification_status": "eq.pending",
+        }),
+        prefer="return=minimal",
+    )
+    _participant_event(claims["account_id"], "activation_succeeded", "participant", {"contact_verified": "email"})
+    return {"verified": True, "message": "Your email is now verified and can be used for account recovery."}
 
 
 @app.post("/participants/recovery/request")
