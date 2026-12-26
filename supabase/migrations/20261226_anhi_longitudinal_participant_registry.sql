@@ -644,6 +644,8 @@ create index if not exists anhi_registration_requests_status_expiry_idx
 create index if not exists anhi_registration_requests_contact_hmac_idx
     on public.anhi_participant_registration_requests (contact_lookup_hmac)
     where contact_lookup_hmac is not null;
+create index if not exists anhi_participant_contacts_lookup_hmac_idx
+    on public.anhi_participant_contacts (contact_lookup_hmac);
 create index if not exists anhi_profile_versions_participant_effective_idx
     on public.anhi_participant_profile_versions (participant_id, effective_from desc);
 create index if not exists anhi_pathway_participant_code_status_idx
