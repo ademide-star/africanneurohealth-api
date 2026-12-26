@@ -134,6 +134,9 @@ create table if not exists public.anhi_participant_registration_requests (
         check (contact_type in ('email', 'phone', 'none')),
     encrypted_contact_value bytea,
     contact_lookup_hmac text,
+    verification_code_hash text,
+    verification_expires_at timestamptz,
+    verification_attempts integer not null default 0 check (verification_attempts >= 0),
     requested_pathways text[] not null default '{}',
     safe_metadata jsonb not null default '{}'::jsonb
         check (jsonb_typeof(safe_metadata) = 'object'),
@@ -191,6 +194,9 @@ create table if not exists public.anhi_participant_accounts (
     activation_code_hash text,
     activation_expires_at timestamptz,
     activation_used_at timestamptz,
+    password_reset_code_hash text,
+    password_reset_expires_at timestamptz,
+    password_reset_attempts integer not null default 0 check (password_reset_attempts >= 0),
     failed_login_attempts integer not null default 0 check (failed_login_attempts >= 0),
     locked_until timestamptz,
     password_changed_at timestamptz,
@@ -227,6 +233,21 @@ create table if not exists public.anhi_participant_account_events (
     safe_metadata jsonb not null default '{}'::jsonb
         check (jsonb_typeof(safe_metadata) = 'object')
 );
+
+create table if not exists public.anhi_participant_sessions (
+    participant_session_id uuid primary key default gen_random_uuid(),
+    account_id uuid not null references public.anhi_participant_accounts(account_id),
+    token_jti_hash text not null unique,
+    created_at timestamptz not null default now(),
+    expires_at timestamptz not null,
+    last_seen_at timestamptz,
+    revoked_at timestamptz,
+    revoke_reason text,
+    check (expires_at > created_at),
+    check (revoked_at is null or revoked_at >= created_at)
+);
+comment on table public.anhi_participant_sessions is
+    'Revocable participant login sessions. Only a keyed hash of the token jti is stored; bearer tokens are never persisted.';
 
 create table if not exists public.anhi_participant_profile_versions (
     profile_version_id uuid primary key default gen_random_uuid(),
@@ -646,6 +667,9 @@ create index if not exists anhi_registration_requests_contact_hmac_idx
     where contact_lookup_hmac is not null;
 create index if not exists anhi_participant_contacts_lookup_hmac_idx
     on public.anhi_participant_contacts (contact_lookup_hmac);
+create index if not exists anhi_participant_sessions_account_active_idx
+    on public.anhi_participant_sessions (account_id, expires_at)
+    where revoked_at is null;
 create index if not exists anhi_profile_versions_participant_effective_idx
     on public.anhi_participant_profile_versions (participant_id, effective_from desc);
 create index if not exists anhi_pathway_participant_code_status_idx
@@ -686,6 +710,7 @@ declare
         'anhi_participant_contacts',
         'anhi_participant_accounts',
         'anhi_participant_account_events',
+        'anhi_participant_sessions',
         'anhi_participant_profile_versions',
         'anhi_pathway_enrolments',
         'anhi_visits',
