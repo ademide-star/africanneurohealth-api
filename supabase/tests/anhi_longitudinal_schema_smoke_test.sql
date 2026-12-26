@@ -271,6 +271,30 @@ insert into public.anhi_audit_events (
     'anhi_visits', :'test_baseline_visit_id', 'insert', 'researcher', 'TEST-STAFF'
 );
 
+insert into public.anhi_participants (
+    participant_code, enrolment_site_id, age_at_enrolment, age_precision
+) values (
+    'ANH-TEST-0002', :'test_site_id', 52, 'estimated'
+)
+returning participant_id as test_other_participant_id \\gset
+
+-- A verified primary email fingerprint cannot be attached to two ANHI accounts.
+do $
+begin
+    begin
+        insert into public.anhi_participant_contacts (
+            participant_id, contact_type, encrypted_contact_value,
+            contact_lookup_hmac, verification_status, is_primary, verified_at
+        ) values (
+            :'test_other_participant_id', 'email', decode('05060708', 'hex'),
+            'test-hmac-fingerprint', 'verified', true, now()
+        );
+        raise exception 'Duplicate verified primary email was incorrectly accepted';
+    exception when unique_violation then
+        null;
+    end;
+end $;
+
 -- The same person must not receive a second account.
 do $$
 begin
