@@ -1714,6 +1714,7 @@ def participant_staff_assisted_register(
                     "legacy_research_id_linked": True,
                     "message": "This legacy participant has already been linked to an ANHI account. Do not create another participant.",
                 }
+            raise HTTPException(status_code=409, detail="A legacy mapping exists but its ANHI participant record could not be resolved. Contact the ANHI data administrator.")
     if payload.age is not None and not 1 <= payload.age <= 120:
         raise HTTPException(status_code=422, detail="Age must be between 1 and 120.")
     pathways = sorted(set(str(x).strip().lower() for x in payload.requested_pathways))
@@ -1737,11 +1738,9 @@ def participant_staff_assisted_register(
         raise HTTPException(status_code=502, detail="Participant registration could not be completed.")
     participant = participant_rows[0]
     activation_code = _participant_new_activation_code()
+    account = None
+    source_link_created = False
     try:
-        account = _participant_insert_account(
-            participant, "staff_assisted", str(researcher.get("sub", "researcher"))[:120],
-            "site_worker_verified", "verified", activation_code,
-        )
         if legacy_registration:
             _supabase_rest(
                 "anhi_participant_source_links", "POST",
@@ -1756,11 +1755,33 @@ def participant_staff_assisted_register(
                 }],
                 prefer="return=minimal",
             )
+            source_link_created = True
+        account = _participant_insert_account(
+            participant, "staff_assisted", str(researcher.get("sub", "researcher"))[:120],
+            "site_worker_verified", "verified", activation_code,
+        )
         _participant_event(
             account["account_id"], "activation_sent", "researcher",
             {"delivery_method": "secure_in_person_handover", "requested_pathways": pathways, "duplicate_check_completed": True, "legacy_record_linked": bool(legacy_registration)},
         )
     except Exception:
+        rollback_accounts = _supabase_rest(
+            "anhi_participant_accounts", "GET",
+            query=urlencode({"select": "account_id", "participant_id": f"eq.{participant['participant_id']}", "limit": "5"}),
+            prefer="return=representation",
+        ) or []
+        for rollback_account in rollback_accounts:
+            account_id = rollback_account["account_id"]
+            _supabase_rest("anhi_participant_sessions", "DELETE", query=urlencode({"account_id": f"eq.{account_id}"}), prefer="return=minimal")
+            _supabase_rest("anhi_participant_account_events", "DELETE", query=urlencode({"account_id": f"eq.{account_id}"}), prefer="return=minimal")
+            _supabase_rest("anhi_participant_accounts", "DELETE", query=urlencode({"account_id": f"eq.{account_id}"}), prefer="return=minimal")
+        _supabase_rest("anhi_participant_contacts", "DELETE", query=urlencode({"participant_id": f"eq.{participant['participant_id']}"}), prefer="return=minimal")
+        if source_link_created:
+            _supabase_rest(
+                "anhi_participant_source_links", "DELETE",
+                query=urlencode({"source_dataset_code": "eq.neurohealth_research_records", "source_participant_reference": f"eq.{legacy_research_id}"}),
+                prefer="return=minimal",
+            )
         _supabase_rest(
             "anhi_participants", "DELETE",
             query=urlencode({"participant_id": f"eq.{participant['participant_id']}"}),
