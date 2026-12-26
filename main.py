@@ -26,7 +26,7 @@ from email.message import EmailMessage
 import urllib.request
 import urllib.error
 from urllib.parse import urlencode, urlparse
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -1736,6 +1736,536 @@ def save_research_outcome(
         "research_id": research_id,
         "outcome_type": outcome_type,
         "note": "Use verified study outcomes for model evaluation; do not treat model predictions as ground-truth labels.",
+    }
+
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# LONGITUDINAL NEUROHEALTH FOLLOW-UP
+# Additive research workflow. Existing stroke and cognitive prediction
+# endpoints above are intentionally unchanged.
+# ═══════════════════════════════════════════════════════════════════════
+
+LONGITUDINAL_ENROLMENT_STATUSES = {
+    "active", "paused", "withdrawn", "completed", "lost_to_follow_up", "deceased"
+}
+LONGITUDINAL_VISIT_TYPES = {"baseline", "follow_up", "unscheduled"}
+LONGITUDINAL_VISIT_STATUSES = {"completed", "partial", "missed", "rescheduled"}
+LONGITUDINAL_MODULES = {"general", "stroke", "cognitive", "caregiver"}
+LONGITUDINAL_CLINICAL_REVIEW_STATUSES = {
+    "not_started", "pending", "reviewed", "referral_made", "urgent_referral"
+}
+LONGITUDINAL_EVENT_TYPES = {
+    "incident_stroke", "recurrent_stroke", "transient_ischaemic_attack",
+    "hospitalisation", "mild_cognitive_impairment_diagnosis",
+    "dementia_syndrome_diagnosis", "other_clinical_diagnosis",
+    "medication_change", "functional_decline", "functional_improvement",
+    "death", "other"
+}
+LONGITUDINAL_VERIFICATION_STATUSES = {
+    "self_reported", "caregiver_reported", "documented",
+    "clinician_verified", "adjudicated"
+}
+LONGITUDINAL_EVENT_SOURCES = {
+    "participant_report", "caregiver_report", "medical_record",
+    "facility_clinician", "adjudication_panel", "health_registry", "other"
+}
+LONGITUDINAL_RESTRICTED_KEYS = {
+    "name", "fullname", "patientname", "participantname", "email",
+    "emailaddress", "phone", "phonenumber", "address", "street",
+    "hospitalnumber", "nationalid", "passportnumber", "dateofbirth",
+    "dob", "contactdetails", "userid", "researchid", "participantid",
+    "patientid", "freetext", "narrative", "notes", "comments",
+    "customnotes", "signature", "nextofkinname", "caregivername"
+}
+
+
+class LongitudinalEnrolmentCreate(BaseModel):
+    research_id: str
+    followup_consent_confirmed: bool
+    followup_consent_version: str
+    consent_documented_date: date
+    follow_up_interval_months: int = 6
+
+
+class LongitudinalVisitCreate(BaseModel):
+    research_id: str
+    visit_type: str
+    visit_date: date
+    visit_status: str = "completed"
+    modules_completed: Optional[list[str]] = None
+    clinical_review_status: str = "pending"
+    next_followup_due_date: Optional[date] = None
+    data_json: Optional[dict] = None
+
+
+class LongitudinalEventCreate(BaseModel):
+    research_id: str
+    event_type: str
+    event_date: date
+    event_value: str
+    verification_status: str = "self_reported"
+    event_source: str = "participant_report"
+    visit_id: Optional[str] = None
+    verified_by_code: Optional[str] = None
+    data_json: Optional[dict] = None
+
+
+class LongitudinalEnrolmentStatusUpdate(BaseModel):
+    follow_up_status: str
+
+
+def _longitudinal_protocol_gate():
+    status = _protocol_collection_status()
+    if not status["collection_enabled"]:
+        raise HTTPException(status_code=423, detail=status["message"])
+
+
+def _longitudinal_validate_research_id(research_id: str) -> str:
+    value = str(research_id or "").strip()
+    if not value.startswith("ANH-") or len(value) > 80:
+        raise HTTPException(status_code=422, detail="A valid ANHRL research ID is required.")
+    return value
+
+
+def _longitudinal_enrolment(research_id: str) -> dict:
+    query = urlencode({
+        "select": (
+            "id,research_id,country,african_subregion,nigeria_geopolitical_zone,"
+            "state_province,study_site,follow_up_interval_months,follow_up_status,"
+            "followup_consent_confirmed,followup_consent_version,created_at,"
+            "next_followup_due_date"
+        ),
+        "research_id": f"eq.{research_id}",
+        "limit": "1",
+    })
+    rows = _supabase_rest(
+        "neurohealth_longitudinal_enrolments", "GET",
+        query=query, prefer="return=representation"
+    ) or []
+    return rows[0] if rows else {}
+
+
+def _longitudinal_clean_json(value, depth=0):
+    """Remove direct identifiers and free-text fields before longitudinal storage."""
+    if depth > 8:
+        return None
+    if isinstance(value, dict):
+        cleaned = {}
+        for key, item in value.items():
+            key_text = str(key)[:100]
+            normalized = re.sub(r"[^a-z0-9]", "", key_text.casefold())
+            if normalized in LONGITUDINAL_RESTRICTED_KEYS or item is None:
+                continue
+            safe = _longitudinal_clean_json(item, depth + 1)
+            if safe is not None:
+                cleaned[key_text] = safe
+        return cleaned
+    if isinstance(value, (list, tuple)):
+        return [
+            _longitudinal_clean_json(item, depth + 1)
+            for item in value[:500]
+        ]
+    if isinstance(value, str):
+        return value[:500]
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return value if np.isfinite(value) else None
+    return None
+
+
+def _longitudinal_staff(authorization: Optional[str]) -> dict:
+    return _require_researcher(authorization)
+
+
+@app.post("/research/longitudinal/enrolments")
+def create_longitudinal_enrolment(
+    payload: LongitudinalEnrolmentCreate,
+    authorization: Optional[str] = Header(default=None),
+):
+    """Enrol an existing pseudonymous ANHRL participant for longitudinal follow-up."""
+    _longitudinal_protocol_gate()
+    staff = _longitudinal_staff(authorization)
+    research_id = _longitudinal_validate_research_id(payload.research_id)
+
+    if payload.followup_consent_confirmed is not True:
+        raise HTTPException(
+            status_code=422,
+            detail="Longitudinal follow-up can only be activated after follow-up consent is documented under the approved protocol.",
+        )
+    consent_version = (payload.followup_consent_version or "").strip()[:80]
+    if not consent_version:
+        raise HTTPException(status_code=422, detail="The documented follow-up consent version is required.")
+    if payload.consent_documented_date > date.today():
+        raise HTTPException(status_code=422, detail="The consent documentation date cannot be in the future.")
+    if not 1 <= payload.follow_up_interval_months <= 24:
+        raise HTTPException(status_code=422, detail="Follow-up interval must be between 1 and 24 months.")
+
+    registration = _participant_registration(research_id)
+    if not registration:
+        raise HTTPException(status_code=404, detail="No ANHRL participant registration was found for this research ID.")
+    if _longitudinal_enrolment(research_id):
+        raise HTTPException(status_code=409, detail="This participant is already enrolled for longitudinal follow-up.")
+
+    row = {
+        "research_id": research_id,
+        "country": registration.get("country"),
+        "african_subregion": registration.get("african_subregion"),
+        "nigeria_geopolitical_zone": registration.get("nigeria_geopolitical_zone"),
+        "state_province": registration.get("state_province"),
+        "study_site": registration.get("study_site"),
+        "follow_up_interval_months": payload.follow_up_interval_months,
+        "follow_up_status": "active",
+        "followup_consent_confirmed": True,
+        "followup_consent_version": consent_version,
+        "consent_documented_date": payload.consent_documented_date.isoformat(),
+        "consent_confirmed_by": str(staff.get("sub", "researcher"))[:120],
+        "consent_confirmed_at": datetime.now(timezone.utc).isoformat(),
+        "enrolled_by": str(staff.get("sub", "researcher"))[:120],
+    }
+    _supabase_rest(
+        "neurohealth_longitudinal_enrolments", "POST", [row],
+        prefer="return=minimal"
+    )
+    return {
+        "enrolled": True,
+        "research_id": research_id,
+        "follow_up_status": "active",
+        "follow_up_interval_months": payload.follow_up_interval_months,
+        "message": "Participant enrolled. Record each subsequent assessment as a dated visit.",
+    }
+
+
+@app.get("/research/longitudinal/enrolments")
+def list_longitudinal_enrolments(
+    authorization: Optional[str] = Header(default=None),
+    follow_up_status: Optional[str] = None,
+    limit: int = 500,
+):
+    _longitudinal_staff(authorization)
+    limit = max(1, min(int(limit), 2000))
+    query_parts = {
+        "select": (
+            "research_id,country,african_subregion,state_province,study_site,"
+            "follow_up_interval_months,follow_up_status,created_at,next_followup_due_date"
+        ),
+        "order": "created_at.desc",
+        "limit": str(limit),
+    }
+    if follow_up_status:
+        if follow_up_status not in LONGITUDINAL_ENROLMENT_STATUSES:
+            raise HTTPException(status_code=422, detail="Unsupported follow-up status.")
+        query_parts["follow_up_status"] = f"eq.{follow_up_status}"
+    rows = _supabase_rest(
+        "neurohealth_longitudinal_enrolments", "GET",
+        query=urlencode(query_parts), prefer="return=representation"
+    ) or []
+    return {"count": len(rows), "enrolments": rows}
+
+
+@app.patch("/research/longitudinal/enrolments/{research_id}/status")
+def update_longitudinal_enrolment_status(
+    research_id: str,
+    payload: LongitudinalEnrolmentStatusUpdate,
+    authorization: Optional[str] = Header(default=None),
+):
+    _longitudinal_protocol_gate()
+    staff = _longitudinal_staff(authorization)
+    research_id = _longitudinal_validate_research_id(research_id)
+    new_status = (payload.follow_up_status or "").strip().lower()
+    if new_status not in LONGITUDINAL_ENROLMENT_STATUSES:
+        raise HTTPException(status_code=422, detail="Unsupported follow-up status.")
+    if not _longitudinal_enrolment(research_id):
+        raise HTTPException(status_code=404, detail="Longitudinal enrolment was not found.")
+    _supabase_rest(
+        "neurohealth_longitudinal_enrolments", "PATCH",
+        {
+            "follow_up_status": new_status,
+            "status_updated_by": str(staff.get("sub", "researcher"))[:120],
+            "status_updated_at": datetime.now(timezone.utc).isoformat(),
+        },
+        query=urlencode({"research_id": f"eq.{research_id}"}),
+        prefer="return=minimal",
+    )
+    return {"updated": True, "research_id": research_id, "follow_up_status": new_status}
+
+
+@app.post("/research/longitudinal/visits")
+def create_longitudinal_visit(
+    payload: LongitudinalVisitCreate,
+    authorization: Optional[str] = Header(default=None),
+):
+    """Store one dated visit for an enrolled participant; never overwrite prior visits."""
+    _longitudinal_protocol_gate()
+    staff = _longitudinal_staff(authorization)
+    research_id = _longitudinal_validate_research_id(payload.research_id)
+    enrolment = _longitudinal_enrolment(research_id)
+    if not enrolment:
+        raise HTTPException(status_code=404, detail="Participant is not enrolled for longitudinal follow-up.")
+    if enrolment.get("follow_up_status") != "active":
+        raise HTTPException(status_code=409, detail="This follow-up record is not active. Review the participant's follow-up status first.")
+    if payload.visit_date > date.today():
+        raise HTTPException(status_code=422, detail="A completed or missed visit date cannot be in the future.")
+
+    visit_type = (payload.visit_type or "").strip().lower()
+    visit_status = (payload.visit_status or "").strip().lower()
+    review_status = (payload.clinical_review_status or "").strip().lower()
+    if visit_type not in LONGITUDINAL_VISIT_TYPES:
+        raise HTTPException(status_code=422, detail="Unsupported visit type.")
+    if visit_status not in LONGITUDINAL_VISIT_STATUSES:
+        raise HTTPException(status_code=422, detail="Unsupported visit status.")
+    if review_status not in LONGITUDINAL_CLINICAL_REVIEW_STATUSES:
+        raise HTTPException(status_code=422, detail="Unsupported clinical review status.")
+
+    modules = sorted(set(payload.modules_completed or []))
+    if any(module not in LONGITUDINAL_MODULES for module in modules):
+        raise HTTPException(status_code=422, detail="Unsupported assessment module.")
+    if visit_status == "completed" and not modules:
+        raise HTTPException(status_code=422, detail="Select at least one completed assessment module.")
+    if visit_status in {"missed", "rescheduled"} and modules:
+        raise HTTPException(status_code=422, detail="Missed or rescheduled visits cannot be marked as completed modules.")
+    if visit_type == "baseline" and visit_status in {"missed", "rescheduled"}:
+        raise HTTPException(status_code=422, detail="A missed or rescheduled appointment cannot be the baseline assessment.")
+
+    prior_query = urlencode({
+        "select": "id,visit_type,visit_date,visit_status",
+        "research_id": f"eq.{research_id}",
+        "order": "visit_date.asc",
+        "limit": "2000",
+    })
+    prior_visits = _supabase_rest(
+        "neurohealth_longitudinal_visits", "GET",
+        query=prior_query, prefer="return=representation"
+    ) or []
+    has_baseline = any(v.get("visit_type") == "baseline" and v.get("visit_status") in {"completed", "partial"} for v in prior_visits)
+    if visit_type == "baseline" and has_baseline:
+        raise HTTPException(status_code=409, detail="A baseline visit already exists. Add a follow-up or unscheduled visit instead.")
+    if visit_type == "follow_up" and not has_baseline:
+        raise HTTPException(status_code=409, detail="Record a baseline visit before adding a scheduled follow-up.")
+    if visit_type == "unscheduled" and not has_baseline:
+        raise HTTPException(status_code=409, detail="Record a baseline visit before adding an unscheduled follow-up.")
+
+    next_due = payload.next_followup_due_date
+    if next_due and next_due <= payload.visit_date:
+        raise HTTPException(status_code=422, detail="The next follow-up date must be after this visit.")
+    if next_due and (next_due - payload.visit_date).days > 730:
+        raise HTTPException(status_code=422, detail="The next follow-up date cannot be more than two years after this visit.")
+
+    clean_data = _longitudinal_clean_json(payload.data_json or {})
+    if len(json.dumps(clean_data, allow_nan=False, default=str)) > 100_000:
+        raise HTTPException(status_code=413, detail="Longitudinal visit data is too large.")
+
+    visit_code = "ANHV-" + uuid.uuid4().hex.upper()
+    row = {
+        "visit_code": visit_code,
+        "research_id": research_id,
+        "visit_type": visit_type,
+        "visit_date": payload.visit_date.isoformat(),
+        "visit_status": visit_status,
+        "modules_completed": modules,
+        "clinical_review_status": review_status,
+        "next_followup_due_date": next_due.isoformat() if next_due else None,
+        "data_json": clean_data,
+        "created_by": str(staff.get("sub", "researcher"))[:120],
+    }
+    _supabase_rest(
+        "neurohealth_longitudinal_visits", "POST", [row],
+        prefer="return=minimal"
+    )
+    return {
+        "saved": True,
+        "research_id": research_id,
+        "visit_code": visit_code,
+        "visit_type": visit_type,
+        "visit_date": payload.visit_date.isoformat(),
+        "modules_completed": modules,
+        "next_followup_due_date": next_due.isoformat() if next_due else None,
+    }
+
+
+@app.post("/research/longitudinal/events")
+def create_longitudinal_event(
+    payload: LongitudinalEventCreate,
+    authorization: Optional[str] = Header(default=None),
+):
+    """Record an event between visits with an explicit evidence/verification level."""
+    _longitudinal_protocol_gate()
+    staff = _longitudinal_staff(authorization)
+    research_id = _longitudinal_validate_research_id(payload.research_id)
+    enrolment = _longitudinal_enrolment(research_id)
+    if not enrolment:
+        raise HTTPException(status_code=404, detail="Participant is not enrolled for longitudinal follow-up.")
+    if enrolment.get("follow_up_status") in {"withdrawn", "completed", "deceased"}:
+        raise HTTPException(status_code=409, detail="New clinical events cannot be added to a closed follow-up record.")
+    if payload.event_date > date.today():
+        raise HTTPException(status_code=422, detail="An observed event date cannot be in the future.")
+
+    event_type = (payload.event_type or "").strip().lower()
+    event_value = (payload.event_value or "").strip()[:100]
+    verification = (payload.verification_status or "").strip().lower()
+    source = (payload.event_source or "").strip().lower()
+    if event_type not in LONGITUDINAL_EVENT_TYPES:
+        raise HTTPException(status_code=422, detail="Unsupported longitudinal event type.")
+    if not event_value:
+        raise HTTPException(status_code=422, detail="A short categorical event value is required.")
+    if verification not in LONGITUDINAL_VERIFICATION_STATUSES:
+        raise HTTPException(status_code=422, detail="Unsupported event verification status.")
+    if source not in LONGITUDINAL_EVENT_SOURCES:
+        raise HTTPException(status_code=422, detail="Unsupported event source.")
+    verified_by = (payload.verified_by_code or "").strip()[:80] or None
+    if verification in {"clinician_verified", "adjudicated"} and not verified_by:
+        raise HTTPException(status_code=422, detail="A coded reviewer identifier is required for verified or adjudicated events.")
+
+    visit_id = None
+    if payload.visit_id:
+        visit_id = payload.visit_id.strip()
+        visit_query = urlencode({
+            "select": "id",
+            "id": f"eq.{visit_id}",
+            "research_id": f"eq.{research_id}",
+            "limit": "1",
+        })
+        linked = _supabase_rest(
+            "neurohealth_longitudinal_visits", "GET",
+            query=visit_query, prefer="return=representation"
+        ) or []
+        if not linked:
+            raise HTTPException(status_code=404, detail="The linked visit was not found for this participant.")
+
+    clean_data = _longitudinal_clean_json(payload.data_json or {})
+    if len(json.dumps(clean_data, allow_nan=False, default=str)) > 50_000:
+        raise HTTPException(status_code=413, detail="Longitudinal event data is too large.")
+
+    row = {
+        "research_id": research_id,
+        "visit_id": visit_id,
+        "event_type": event_type,
+        "event_date": payload.event_date.isoformat(),
+        "event_value": event_value,
+        "verification_status": verification,
+        "event_source": source,
+        "verified_by_code": verified_by,
+        "data_json": clean_data,
+        "created_by": str(staff.get("sub", "researcher"))[:120],
+    }
+    _supabase_rest(
+        "neurohealth_longitudinal_events", "POST", [row],
+        prefer="return=minimal"
+    )
+    if event_type == "death" and verification in {"clinician_verified", "adjudicated"}:
+        _supabase_rest(
+            "neurohealth_longitudinal_enrolments", "PATCH",
+            {
+                "follow_up_status": "deceased",
+                "status_updated_by": str(staff.get("sub", "researcher"))[:120],
+                "status_updated_at": datetime.now(timezone.utc).isoformat(),
+            },
+            query=urlencode({"research_id": f"eq.{research_id}"}),
+            prefer="return=minimal",
+        )
+    return {
+        "saved": True,
+        "research_id": research_id,
+        "event_type": event_type,
+        "event_date": payload.event_date.isoformat(),
+        "verification_status": verification,
+    }
+
+
+@app.get("/research/longitudinal/timeline/{research_id}")
+def get_longitudinal_timeline(
+    research_id: str,
+    authorization: Optional[str] = Header(default=None),
+):
+    _longitudinal_staff(authorization)
+    research_id = _longitudinal_validate_research_id(research_id)
+    enrolment = _longitudinal_enrolment(research_id)
+    if not enrolment:
+        raise HTTPException(status_code=404, detail="Longitudinal enrolment was not found.")
+
+    visits = _supabase_rest(
+        "neurohealth_longitudinal_visits", "GET",
+        query=urlencode({
+            "select": (
+                "id,visit_code,visit_type,visit_date,visit_status,modules_completed,"
+                "clinical_review_status,next_followup_due_date,data_json,created_at"
+            ),
+            "research_id": f"eq.{research_id}",
+            "order": "visit_date.asc,created_at.asc",
+            "limit": "2000",
+        }),
+        prefer="return=representation",
+    ) or []
+    events = _supabase_rest(
+        "neurohealth_longitudinal_events", "GET",
+        query=urlencode({
+            "select": (
+                "id,visit_id,event_type,event_date,event_value,verification_status,"
+                "event_source,verified_by_code,data_json,created_at"
+            ),
+            "research_id": f"eq.{research_id}",
+            "order": "event_date.asc,created_at.asc",
+            "limit": "2000",
+        }),
+        prefer="return=representation",
+    ) or []
+    return {
+        "enrolment": enrolment,
+        "visit_count": len(visits),
+        "event_count": len(events),
+        "visits": visits,
+        "events": events,
+    }
+
+
+@app.get("/research/longitudinal/summary")
+def get_longitudinal_summary(authorization: Optional[str] = Header(default=None)):
+    _longitudinal_staff(authorization)
+    enrolments = _fetch_all_supabase_rows(
+        "neurohealth_longitudinal_enrolments",
+        "research_id,follow_up_status,follow_up_interval_months,country",
+        page_size=1000,
+        max_rows=100000,
+    )
+    visits = _fetch_all_supabase_rows(
+        "neurohealth_longitudinal_visits",
+        "research_id,visit_type,visit_status,modules_completed,visit_date",
+        page_size=1000,
+        max_rows=100000,
+    )
+    events = _fetch_all_supabase_rows(
+        "neurohealth_longitudinal_events",
+        "research_id,event_type,verification_status,event_date",
+        page_size=1000,
+        max_rows=100000,
+    )
+    enrolment_status_counts = {}
+    visit_type_counts = {}
+    visit_status_counts = {}
+    event_type_counts = {}
+    for row in enrolments:
+        key = row.get("follow_up_status", "unknown")
+        enrolment_status_counts[key] = enrolment_status_counts.get(key, 0) + 1
+    for row in visits:
+        visit_type = row.get("visit_type", "unknown")
+        visit_type_counts[visit_type] = visit_type_counts.get(visit_type, 0) + 1
+        visit_status = row.get("visit_status", "unknown")
+        visit_status_counts[visit_status] = visit_status_counts.get(visit_status, 0) + 1
+    for row in events:
+        key = row.get("event_type", "unknown")
+        event_type_counts[key] = event_type_counts.get(key, 0) + 1
+    return {
+        "unique_longitudinal_participants": len({r.get("research_id") for r in enrolments if r.get("research_id")}),
+        "visit_records": len(visits),
+        "event_records": len(events),
+        "enrolments_by_status": enrolment_status_counts,
+        "visits_by_type": visit_type_counts,
+        "visits_by_status": visit_status_counts,
+        "events_by_type": event_type_counts,
+        "note": "Counts distinguish unique enrolled participants from repeated visit and event records. They are not disease prevalence estimates.",
     }
 
 
