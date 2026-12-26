@@ -1,0 +1,58 @@
+name: Validate ANHI longitudinal API
+
+on:
+  push:
+    branches:
+      - feature/anhi-longitudinal-followup-foundation
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  validate-api:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Compile API
+        run: python -m py_compile main.py
+      - name: Check longitudinal routes and safeguards
+        run: |
+          python - <<'PY'
+          import ast
+          from pathlib import Path
+
+          tree = ast.parse(Path("main.py").read_text(encoding="utf-8"))
+          routes = set()
+          for node in ast.walk(tree):
+              if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                  continue
+              for decorator in node.decorator_list:
+                  if isinstance(decorator, ast.Call) and isinstance(decorator.func, ast.Attribute):
+                      if isinstance(decorator.func.value, ast.Name) and decorator.func.value.id == "app":
+                          if decorator.args and isinstance(decorator.args[0], ast.Constant):
+                              routes.add((decorator.func.attr.upper(), decorator.args[0].value))
+
+          required = {
+              ("POST", "/public/followup/enrol"),
+              ("GET", "/public/followup/me"),
+              ("POST", "/public/followup/visits"),
+              ("GET", "/public/followup/timeline"),
+              ("POST", "/public/followup/withdraw"),
+              ("POST", "/research/longitudinal/visits"),
+              ("POST", "/predict/stroke"),
+          }
+          missing = required - routes
+          assert not missing, f"Missing required routes: {sorted(missing)}"
+          source = Path("main.py").read_text(encoding="utf-8")
+          assert "if visit_date == last_date:" in source, "Same-day assessments must share one visit"
+          assert "neurohealth_public_followup_assessments" in source
+          print(f"Validated {len(required)} required routes and longitudinal safeguards.")
+          PY
+      - name: Check migration table definitions
+        run: |
+          grep -q "neurohealth_public_followup_profiles" supabase/migrations/20261226_anhi_longitudinal_followup.sql
+          grep -q "neurohealth_public_followup_assessments" supabase/migrations/20261226_anhi_longitudinal_followup.sql
+          grep -q "public_followup_assessment_same_profile_fk" supabase/migrations/20261226_anhi_longitudinal_followup.sql
