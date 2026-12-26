@@ -87,7 +87,7 @@ The public pathway must recognise a returning individual as the same pseudonymou
 
 - \`POST /public/followup/enrol\`: creates a pseudonymous self-service profile after explicit acceptance of the versioned privacy notice.
 - \`GET /public/followup/me\`: verifies the private return token and returns the minimal profile.
-- \`POST /public/followup/visits\`: saves the first completed screening as baseline and every subsequent completed screening as follow-up. Stroke, cognitive and combined screening are supported.
+- \`POST /public/followup/visits\`: saves the first completed encounter as baseline and every later encounter on a different date as follow-up. Stroke and cognitive modules completed on the same date are grouped under one visit, with separate assessment records.
 - \`GET /public/followup/timeline\`: returns that person's own screening history after token verification.
 - \`POST /public/followup/withdraw\`: disables further self-service access by invalidating the token.
 
@@ -95,7 +95,7 @@ The raw return token is shown once and is never stored in the database. The publ
 
 This public self-service history is separate from the professional clinical patient record and the restricted ANHRL research cohort. If an individual chooses to share a public screening summary with a health facility, the health facility creates or links its own clinical record under its own governance and consent requirements.
 
-A returning assessment is automatically labelled \`follow_up\` by the server based on the participant's existing completed visit history. The individual does not need to decide whether they are baseline or follow-up. Each submission should include a stable client-generated UUID \`submission_id\` to make network retries idempotent.
+A returning encounter on a later date is automatically labelled \`follow_up\` by the server based on the participant's existing visit history. The individual does not need to decide whether they are baseline or follow-up. Multiple modules completed on the same day share one visit number and are stored as separate assessment records. Each module submission should include a stable client-generated UUID \`submission_id\` to make network retries idempotent; repeat attempts are numbered.
 
 ## Limits and safeguards
 
