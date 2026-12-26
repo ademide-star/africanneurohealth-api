@@ -26,7 +26,7 @@ from email.message import EmailMessage
 import urllib.request
 import urllib.error
 from urllib.parse import urlencode, urlparse
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone, timedelta, date
 from threading import Lock
 
 from argon2 import PasswordHasher
@@ -1077,7 +1077,7 @@ def _participant_contact_keys() -> tuple[bytes, bytes]:
 
 def _participant_normalize_email(value: str) -> str:
     email = (value or "").strip().lower()
-    if len(email) > 254 or not re.fullmatch(r"[^@\\s]+@[^@\\s]+\\.[^@\\s]+", email):
+    if len(email) > 254 or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
         raise HTTPException(status_code=422, detail="Enter a valid email address.")
     return email
 
@@ -1452,6 +1452,7 @@ def participant_self_register(payload: ParticipantSelfRegistrationRequest):
             "contact_lookup_hmac": f"eq.{contact_hmac}",
             "request_status": "eq.pending_verification",
             "expires_at": f"gt.{_participant_now()}",
+            "verification_expires_at": f"gt.{_participant_now()}",
             "limit": "1",
         }),
         prefer="return=representation",
@@ -1498,7 +1499,7 @@ def participant_self_register(payload: ParticipantSelfRegistrationRequest):
 @app.post("/participants/register/self/verify")
 def participant_self_register_verify(payload: ParticipantSelfRegistrationVerify):
     email = _participant_normalize_email(payload.email)
-    if not re.fullmatch(r"\\d{6}", payload.verification_code or ""):
+    if not re.fullmatch(r"\d{6}", payload.verification_code or ""):
         raise HTTPException(status_code=422, detail="Enter the six-digit verification code.")
     contact_hmac = _participant_contact_hmac(email)
     _participant_rate_limit("self-verify:" + contact_hmac, limit=8)
