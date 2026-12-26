@@ -74,7 +74,7 @@ def register_anhi_visit_routes(app, supabase_rest, require_participant,
         rows = supabase_rest(
             "anhi_pathway_enrolments", "GET",
             query=urlencode({
-                "select": "pathway_enrolment_id,pathway_code,participation_status",
+                "select": "pathway_enrolment_id,pathway_code,participation_status,membership_id",
                 "participant_id": f"eq.{participant_id}",
                 "pathway_code": f"in.({','.join(requested)})",
                 "participation_status": "in.(enrolled,active)",
@@ -94,7 +94,7 @@ def register_anhi_visit_routes(app, supabase_rest, require_participant,
         enrolments = supabase_rest(
             "anhi_pathway_enrolments", "GET",
             query=urlencode({
-                "select": "pathway_enrolment_id",
+                "select": "pathway_enrolment_id,membership_id",
                 "participant_id": f"eq.{participant_id}",
                 "pathway_code": f"eq.{pathway}",
                 "participation_status": "in.(enrolled,active)",
@@ -103,14 +103,19 @@ def register_anhi_visit_routes(app, supabase_rest, require_participant,
         ) or []
         if not enrolments:
             return False
+        consent_filters = {
+            "select": "consent_id,follow_up_permission,consent_decision",
+            "order": "consent_date.desc,created_at.desc",
+            "limit": "1",
+        }
+        if enrolments[0].get("membership_id"):
+            consent_filters["membership_id"] = f"eq.{enrolments[0]['membership_id']}"
+        else:
+            consent_filters["participant_id"] = f"eq.{participant_id}"
         consent = supabase_rest(
             "anhi_participant_consents", "GET",
-            query=urlencode({
-                "select": "consent_id,follow_up_permission,consent_decision",
-                "participant_id": f"eq.{participant_id}",
-                "order": "consent_date.desc,created_at.desc",
-                "limit": "1",
-            }), prefer="return=representation"
+            query=urlencode(consent_filters),
+            prefer="return=representation"
         ) or []
         return bool(consent and consent[0].get("follow_up_permission") and consent[0].get("consent_decision") == "granted")
 
