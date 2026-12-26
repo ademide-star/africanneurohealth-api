@@ -1789,6 +1789,7 @@ def participant_staff_assisted_register(
         )
         raise
     return {
+        "participant_id": participant["participant_id"],
         "participant_code": participant_code,
         "activation_code": activation_code,
         "activation_expires_in": 86400,
