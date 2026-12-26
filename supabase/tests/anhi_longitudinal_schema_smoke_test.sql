@@ -14,8 +14,8 @@ begin
       and c.relname like 'anhi_%'
       and c.relrowsecurity;
 
-    if protected_count <> 31 then
-        raise exception 'Expected 31 ANHI tables with RLS enabled, found %', protected_count;
+    if protected_count <> 32 then
+        raise exception 'Expected 32 ANHI tables with RLS enabled, found %', protected_count;
     end if;
 
     if has_table_privilege('anon', 'public.anhi_participants', 'select') then
@@ -120,6 +120,14 @@ insert into public.anhi_visits (
     :'test_profile_version_id', current_date, :'test_site_id', 'submitted', now()
 )
 returning visit_id as test_baseline_visit_id \gset
+
+
+insert into public.anhi_visit_assessment_payloads (
+    visit_id, pathway_code, payload_schema_version, assessment_data, recorded_by_role
+) values (
+    :'test_baseline_visit_id', 'stroke', '1.0',
+    '{"risk_level":"moderate","salt_frequency":"daily"}'::jsonb, 'researcher'
+);
 
 insert into public.anhi_visit_pathways (
     visit_id, participant_id, pathway_enrolment_id, pathway_code,
