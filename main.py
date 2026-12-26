@@ -904,6 +904,7 @@ class ParticipantStaffRegistration(BaseModel):
     sex: Optional[str] = None
     site_id: Optional[str] = None
     existing_participant_code: Optional[str] = None
+    duplicate_check_completed: bool = False
     requested_pathways: list[str] = Field(default_factory=list)
 
 
@@ -1060,8 +1061,10 @@ _PARTICIPANT_RATE_LOCK = Lock()
 _PARTICIPANT_PROFILE_DENY_KEYS = {
     "name", "fullname", "firstname", "lastname", "patientname", "participantname",
     "email", "emailaddress", "phone", "phonenumber", "mobile", "address", "street",
-    "hospitalnumber", "nationalid", "passportnumber", "dateofbirth", "dob",
-    "contactdetails", "nextofkin", "emergencycontact", "password", "activationcode",
+    "hospitalnumber", "hospitalid", "nationalid", "nationalidnumber", "nin", "passportnumber",
+    "dateofbirth", "birthdate", "dob", "phoneno", "mobileno", "telephone", "telephonenumber",
+    "residentialaddress", "streetaddress", "contactperson", "contactdetails", "nextofkin",
+    "emergencycontact", "password", "activationcode",
     "recoverycode", "token", "participantcode", "participantid", "userid"
 }
 _PARTICIPANT_ALLOWED_PATHWAYS = {"stroke", "cognitive"}
@@ -1641,6 +1644,8 @@ def participant_staff_assisted_register(
     if not status["collection_enabled"]:
         raise HTTPException(status_code=423, detail=status["message"])
     researcher = _require_researcher(authorization)
+    if not payload.duplicate_check_completed:
+        raise HTTPException(status_code=422, detail="Confirm that the participant has been checked for an existing ANHI Participant ID before creating a new record.")
     if payload.existing_participant_code:
         existing_code = payload.existing_participant_code.strip().upper()
         existing_people = _supabase_rest(
@@ -1691,7 +1696,7 @@ def participant_staff_assisted_register(
         )
         _participant_event(
             account["account_id"], "activation_sent", "researcher",
-            {"delivery_method": "secure_in_person_handover", "requested_pathways": pathways},
+            {"delivery_method": "secure_in_person_handover", "requested_pathways": pathways, "duplicate_check_completed": True},
         )
     except Exception:
         _supabase_rest(
