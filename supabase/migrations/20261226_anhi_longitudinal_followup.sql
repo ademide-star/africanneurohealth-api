@@ -203,6 +203,8 @@ create table if not exists public.neurohealth_public_followup_visits (
     created_at timestamptz not null default now(),
     constraint public_followup_visit_number_unique
         unique (public_profile_id, visit_number),
+    constraint public_followup_visit_id_profile_unique
+        unique (id, public_profile_id),
     constraint public_followup_visit_baseline_number_check
         check (
             (visit_number = 1 and visit_type = 'baseline')
@@ -216,9 +218,7 @@ create table if not exists public.neurohealth_public_followup_assessments (
     public_profile_id uuid not null
         references public.neurohealth_public_followup_profiles(id)
         on update cascade on delete restrict,
-    visit_id uuid not null
-        references public.neurohealth_public_followup_visits(id)
-        on update cascade on delete restrict,
+    visit_id uuid not null,
     visit_number integer not null check (visit_number >= 1),
     visit_type text not null check (visit_type in ('baseline', 'follow_up')),
     visit_date date not null,
@@ -233,6 +233,10 @@ create table if not exists public.neurohealth_public_followup_assessments (
     model_version text,
     submission_id uuid,
     created_at timestamptz not null default now(),
+    constraint public_followup_assessment_same_profile_fk
+        foreign key (visit_id, public_profile_id)
+        references public.neurohealth_public_followup_visits(id, public_profile_id)
+        on update cascade on delete restrict,
     constraint public_followup_assessment_attempt_unique
         unique (visit_id, assessment_type, attempt_number),
     constraint public_followup_submission_unique
