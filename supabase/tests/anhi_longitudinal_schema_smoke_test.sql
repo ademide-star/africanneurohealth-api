@@ -1,0 +1,342 @@
+-- Ephemeral database smoke test for the ANHI longitudinal registry migration.
+-- Executed only against the disposable PostgreSQL service in GitHub Actions.
+\set ON_ERROR_STOP on
+
+do $$
+declare
+    protected_count integer;
+begin
+    select count(*) into protected_count
+    from pg_class c
+    join pg_namespace n on n.oid = c.relnamespace
+    where n.nspname = 'public'
+      and c.relkind = 'r'
+      and c.relname like 'anhi_%'
+      and c.relrowsecurity;
+
+    if protected_count <> 32 then
+        raise exception 'Expected 32 ANHI tables with RLS enabled, found %', protected_count;
+    end if;
+
+    if has_table_privilege('anon', 'public.anhi_participants', 'select') then
+        raise exception 'anon role unexpectedly has access to participant records';
+    end if;
+
+    if has_table_privilege('authenticated', 'public.anhi_participant_accounts', 'select') then
+        raise exception 'authenticated role unexpectedly has access to participant accounts';
+    end if;
+
+    if not has_table_privilege('service_role', 'public.anhi_participants', 'select') then
+        raise exception 'service_role is missing backend access to participant records';
+    end if;
+end $$;
+
+begin;
+
+insert into public.anhi_sites (site_code, site_name, country_code)
+values ('TEST-SITE', 'ANHI Disposable Test Site', 'NG')
+returning site_id as test_site_id \gset
+
+insert into public.anhi_cohorts (cohort_code, cohort_name, protocol_version)
+values ('TEST-COHORT', 'ANHI Disposable Test Cohort', 'smoke-test-only')
+returning cohort_id as test_cohort_id \gset
+
+insert into public.anhi_participants (
+    participant_code, enrolment_site_id, age_at_enrolment, age_precision
+) values (
+    'ANH-TEST-0001', :'test_site_id', 45, 'estimated'
+)
+returning participant_id as test_participant_id \gset
+
+insert into public.anhi_participant_cohort_memberships (
+    participant_id, cohort_id, eligibility_status, participation_status
+) values (
+    :'test_participant_id', :'test_cohort_id', 'eligible', 'active'
+)
+returning membership_id as test_membership_id \gset
+
+insert into public.anhi_participant_accounts (
+    participant_id, account_status, registration_method,
+    registered_by_staff_code, verification_status,
+    password_hash, password_hash_algorithm, activated_at
+) values (
+    :'test_participant_id', 'active', 'staff_assisted',
+    'TEST-STAFF', 'verified',
+    '$argon2id$v=19$m=65536,t=3,p=1$test-salt$test-hash',
+    'argon2id', now()
+)
+returning account_id as test_account_id \gset
+
+insert into public.anhi_participant_account_events (
+    account_id, event_type, source_role
+) values (:'test_account_id', 'activation_succeeded', 'participant');
+
+insert into public.anhi_participant_sessions (
+    account_id, token_jti_hash, expires_at
+) values (
+    :'test_account_id', 'test-session-jti-hash', now() + interval '8 hours'
+);
+
+insert into public.anhi_participant_contacts (
+    participant_id, contact_type, encrypted_contact_value,
+    contact_lookup_hmac, verification_status, is_primary, verified_at
+) values (
+    :'test_participant_id', 'email', decode('01020304', 'hex'),
+    'test-hmac-fingerprint', 'verified', true, now()
+);
+
+insert into public.anhi_participant_profile_versions (
+    participant_id, profile_schema_version, profile_data, updated_by_role
+) values (
+    :'test_participant_id', '1.0',
+    '{"nutrition_completed":true,"stress_completed":true}'::jsonb,
+    'participant'
+)
+returning profile_version_id as test_profile_version_id \gset
+
+insert into public.anhi_pathway_enrolments (
+    participant_id, membership_id, pathway_code,
+    eligibility_status, participation_status, enrolment_source
+) values (
+    :'test_participant_id', :'test_membership_id', 'stroke',
+    'eligible', 'active', 'staff_assisted'
+)
+returning pathway_enrolment_id as test_stroke_enrolment_id \gset
+
+insert into public.anhi_pathway_enrolments (
+    participant_id, membership_id, pathway_code,
+    eligibility_status, participation_status, enrolment_source
+) values (
+    :'test_participant_id', :'test_membership_id', 'cognitive',
+    'eligible', 'active', 'staff_assisted'
+)
+returning pathway_enrolment_id as test_cognitive_enrolment_id \gset
+
+insert into public.anhi_visits (
+    participant_id, membership_id, visit_sequence, profile_version_id,
+    visit_date, site_id, visit_completion_status, submitted_at
+) values (
+    :'test_participant_id', :'test_membership_id', 1,
+    :'test_profile_version_id', current_date, :'test_site_id', 'submitted', now()
+)
+returning visit_id as test_baseline_visit_id \gset
+
+
+insert into public.anhi_visit_assessment_payloads (
+    visit_id, pathway_code, payload_schema_version, assessment_data, recorded_by_role
+) values (
+    :'test_baseline_visit_id', 'stroke', '1.0',
+    '{"risk_level":"moderate","salt_frequency":"daily"}'::jsonb, 'researcher'
+);
+
+insert into public.anhi_visit_pathways (
+    visit_id, participant_id, pathway_enrolment_id, pathway_code,
+    pathway_assessment_type, pathway_completion_status, completed_at
+) values
+(
+    :'test_baseline_visit_id', :'test_participant_id',
+    :'test_stroke_enrolment_id', 'stroke', 'baseline', 'submitted', now()
+),
+(
+    :'test_baseline_visit_id', :'test_participant_id',
+    :'test_cognitive_enrolment_id', 'cognitive', 'baseline', 'submitted', now()
+);
+
+insert into public.anhi_visits (
+    participant_id, membership_id, visit_sequence, profile_version_id,
+    visit_date, site_id, visit_completion_status, submitted_at
+) values (
+    :'test_participant_id', :'test_membership_id', 2,
+    :'test_profile_version_id', current_date + 90, :'test_site_id', 'submitted', now()
+)
+returning visit_id as test_followup_visit_id \gset
+
+insert into public.anhi_visit_pathways (
+    visit_id, participant_id, pathway_enrolment_id, pathway_code,
+    pathway_assessment_type, pathway_completion_status, completed_at
+) values (
+    :'test_followup_visit_id', :'test_participant_id',
+    :'test_stroke_enrolment_id', 'stroke', 'follow_up', 'submitted', now()
+)
+returning visit_pathway_id as test_stroke_followup_pathway_id \gset
+
+insert into public.anhi_visit_pathways (
+    visit_id, participant_id, pathway_enrolment_id, pathway_code,
+    pathway_assessment_type, pathway_completion_status, completed_at
+) values (
+    :'test_followup_visit_id', :'test_participant_id',
+    :'test_cognitive_enrolment_id', 'cognitive', 'follow_up', 'submitted', now()
+)
+returning visit_pathway_id as test_cognitive_followup_pathway_id \gset
+
+insert into public.anhi_follow_up_schedule (
+    pathway_enrolment_id, follow_up_sequence, planned_due_date,
+    follow_up_status, completed_visit_pathway_id
+) values (
+    :'test_stroke_enrolment_id', 1, current_date + 90,
+    'completed', :'test_stroke_followup_pathway_id'
+);
+
+insert into public.anhi_follow_up_schedule (
+    pathway_enrolment_id, follow_up_sequence, planned_due_date,
+    follow_up_status, completed_visit_pathway_id
+) values (
+    :'test_cognitive_enrolment_id', 1, current_date + 90,
+    'completed', :'test_cognitive_followup_pathway_id'
+);
+
+insert into public.anhi_follow_up_schedule (
+    pathway_enrolment_id, follow_up_sequence, planned_due_date,
+    follow_up_status
+) values (
+    :'test_stroke_enrolment_id', 2, current_date + 180, 'missed'
+);
+
+insert into public.anhi_blood_pressure_measurements (
+    visit_id, reading_number, systolic_mmhg, diastolic_mmhg
+) values (:'test_baseline_visit_id', 1, 128, 82);
+
+insert into public.anhi_glucose_measurements (
+    visit_id, test_type, result_value, result_unit
+) values (:'test_baseline_visit_id', 'fasting', 5.4, 'mmol/L');
+
+insert into public.anhi_cognitive_test_records (
+    visit_id, instrument_code, instrument_version, respondent_type,
+    total_score, maximum_score, completion_status
+) values (
+    :'test_baseline_visit_id', 'MMSE', 'test-version-1',
+    'participant', 27, 30, 'complete'
+)
+returning cognitive_test_id as test_cognitive_test_id \gset
+
+insert into public.anhi_cognitive_domain_scores (
+    cognitive_test_id, domain_code, raw_score, maximum_score
+) values (:'test_cognitive_test_id', 'orientation', 9, 10);
+
+insert into public.anhi_functional_assessments (
+    visit_id, instrument_code, instrument_version, respondent_type,
+    total_score, maximum_score, completion_status
+) values (
+    :'test_baseline_visit_id', 'ADL', 'test-version-1',
+    'participant', 5, 6, 'complete'
+)
+returning functional_assessment_id as test_functional_assessment_id \gset
+
+insert into public.anhi_functional_domain_scores (
+    functional_assessment_id, domain_code, raw_score, maximum_score
+) values (:'test_functional_assessment_id', 'bathing', 1, 1);
+
+insert into public.anhi_caregiver_reports (
+    visit_id, respondent_code, change_since_previous_visit, change_direction
+) values (
+    :'test_followup_visit_id', 'TEST-CAREGIVER-1', 'yes', 'unchanged'
+);
+
+insert into public.anhi_clinical_outcomes (
+    participant_id, visit_id, outcome_date, outcome_type,
+    diagnosis_or_event_label, confirmation_status, confirmation_date
+) values (
+    :'test_participant_id', :'test_baseline_visit_id', current_date,
+    'diagnosis', 'Test clinical outcome', 'confirmed', current_date
+);
+
+insert into public.anhi_referrals (
+    participant_id, source_visit_id, referral_date, referral_reason_code
+) values (
+    :'test_participant_id', :'test_baseline_visit_id', current_date, 'test_reason'
+);
+
+insert into public.anhi_model_predictions (
+    participant_id, source_visit_id, model_name, model_version,
+    target_definition, input_schema_version, predicted_value
+) values (
+    :'test_participant_id', :'test_baseline_visit_id',
+    'test-model', '0.0.1', 'test-target', '1.0', 0.25
+);
+
+insert into public.anhi_dataset_releases (
+    release_code, outcome_definition, feature_schema_version, split_method, random_seed
+) values (
+    'TEST-RELEASE', 'Test outcome', '1.0', 'GroupShuffleSplit', 42
+)
+returning dataset_release_id as test_dataset_release_id \gset
+
+insert into public.anhi_ml_dataset_assignments (
+    dataset_release_id, participant_id, split_name, assignment_method, random_seed
+) values (
+    :'test_dataset_release_id', :'test_participant_id', 'train', 'GroupShuffleSplit', 42
+);
+
+insert into public.anhi_participant_source_links (
+    participant_id, source_dataset_code, source_participant_reference, mapping_status
+) values (
+    :'test_participant_id', 'TEST-SOURCE', 'SOURCE-PERSON-0001', 'verified'
+);
+
+insert into public.anhi_audit_events (
+    entity_table, entity_id, action, actor_role, actor_code
+) values (
+    'anhi_visits', :'test_baseline_visit_id', 'insert', 'researcher', 'TEST-STAFF'
+);
+
+insert into public.anhi_participants (
+    participant_code, enrolment_site_id, age_at_enrolment, age_precision
+) values (
+    'ANH-TEST-0002', :'test_site_id', 52, 'estimated'
+)
+returning participant_id as test_other_participant_id \gset
+
+-- A verified primary email fingerprint cannot be attached to two ANHI accounts.
+do $anhi$
+begin
+    begin
+        insert into public.anhi_participant_contacts (
+            participant_id, contact_type, encrypted_contact_value,
+            contact_lookup_hmac, verification_status, is_primary, verified_at
+        ) values (
+            (select participant_id from public.anhi_participants where participant_code = 'ANH-TEST-0002'), 'email', decode('05060708', 'hex'),
+            'test-hmac-fingerprint', 'verified', true, now()
+        );
+        raise exception 'Duplicate verified primary email was incorrectly accepted';
+    exception when unique_violation then
+        null;
+    end;
+end $anhi$;
+
+-- The same person must not receive a second account.
+do $$
+begin
+    begin
+        insert into public.anhi_participant_accounts (
+            participant_id, registration_method, registered_by_staff_code
+        ) values (
+            (select participant_id from public.anhi_participants
+             where participant_code = 'ANH-TEST-0001'),
+            'staff_assisted', 'TEST-STAFF'
+        );
+        raise exception 'Duplicate participant account was incorrectly accepted';
+    exception when unique_violation then
+        null;
+    end;
+end $$;
+
+-- A participant must not be assigned to multiple partitions in one release.
+do $$
+begin
+    begin
+        insert into public.anhi_ml_dataset_assignments (
+            dataset_release_id, participant_id, split_name, assignment_method
+        ) values (
+            (select dataset_release_id from public.anhi_dataset_releases
+             where release_code = 'TEST-RELEASE'),
+            (select participant_id from public.anhi_participants
+             where participant_code = 'ANH-TEST-0001'),
+            'test', 'negative-test'
+        );
+        raise exception 'Duplicate participant split assignment was incorrectly accepted';
+    exception when unique_violation then
+        null;
+    end;
+end $$;
+
+rollback;
