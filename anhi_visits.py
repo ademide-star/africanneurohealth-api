@@ -212,15 +212,14 @@ def register_anhi_visit_routes(app, supabase_rest, require_participant,
                     raise HTTPException(status_code=422, detail=f"{pathway} assessment must be an object.")
                 safe = _clean_payload(data)
                 if safe:
-                    observation = {
+                    assessment_row = {
                         "visit_id": visit_id,
-                        "risk_factor_code": f"anhi_{pathway}_assessment",
-                        "observation_value": safe,
-                        "observation_source": "other",
-                        "certainty": "self_reported",
-                        "observed_at": datetime.combine(payload.visit_date, datetime.min.time(), tzinfo=timezone.utc).isoformat(),
+                        "pathway_code": pathway,
+                        "payload_schema_version": "1.0",
+                        "assessment_data": safe,
+                        "recorded_by_role": actor_role,
                     }
-                    supabase_rest("anhi_vascular_risk_observations", "POST", [observation], prefer="return=minimal")
+                    supabase_rest("anhi_visit_assessment_payloads", "POST", [assessment_row], prefer="return=minimal")
                 _write_structured_measurements(supabase_rest, visit_id, pathway, safe, payload.visit_date)
             supabase_rest(
                 "anhi_visits", "PATCH",
