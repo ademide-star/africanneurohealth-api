@@ -276,10 +276,10 @@ insert into public.anhi_participants (
 ) values (
     'ANH-TEST-0002', :'test_site_id', 52, 'estimated'
 )
-returning participant_id as test_other_participant_id \\gset
+returning participant_id as test_other_participant_id \gset
 
 -- A verified primary email fingerprint cannot be attached to two ANHI accounts.
-do $
+do $anhi$
 begin
     begin
         insert into public.anhi_participant_contacts (
@@ -293,7 +293,7 @@ begin
     exception when unique_violation then
         null;
     end;
-end $;
+end $anhi$;
 
 -- The same person must not receive a second account.
 do $$
