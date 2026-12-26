@@ -903,6 +903,7 @@ class ParticipantStaffRegistration(BaseModel):
     age: Optional[int] = None
     sex: Optional[str] = None
     site_id: Optional[str] = None
+    existing_participant_code: Optional[str] = None
     requested_pathways: list[str] = Field(default_factory=list)
 
 
@@ -1518,6 +1519,7 @@ def participant_self_register_verify(payload: ParticipantSelfRegistrationVerify)
             "contact_lookup_hmac": f"eq.{contact_hmac}",
             "request_status": "eq.pending_verification",
             "expires_at": f"gt.{_participant_now()}",
+            "verification_expires_at": f"gt.{_participant_now()}",
             "limit": "1",
         }),
         prefer="return=representation",
@@ -1628,6 +1630,26 @@ def participant_staff_assisted_register(
     if not status["collection_enabled"]:
         raise HTTPException(status_code=423, detail=status["message"])
     researcher = _require_researcher(authorization)
+    if payload.existing_participant_code:
+        existing_code = payload.existing_participant_code.strip().upper()
+        existing_people = _supabase_rest(
+            "anhi_participants", "GET",
+            query=urlencode({"select": "participant_id,participant_code", "participant_code": f"eq.{existing_code}", "limit": "1"}),
+            prefer="return=representation",
+        ) or []
+        if existing_people:
+            existing_accounts = _supabase_rest(
+                "anhi_participant_accounts", "GET",
+                query=urlencode({"select": "account_status", "participant_id": f"eq.{existing_people[0]['participant_id']}", "limit": "1"}),
+                prefer="return=representation",
+            ) or []
+            return {
+                "existing_account": True,
+                "participant_code": existing_people[0]["participant_code"],
+                "account_status": existing_accounts[0]["account_status"] if existing_accounts else "not_activated",
+                "message": "This participant record already exists. Do not create another participant. Use account activation recovery or password recovery as appropriate.",
+            }
+        raise HTTPException(status_code=404, detail="The supplied existing ANHI Participant ID was not found.")
     if payload.age is not None and not 1 <= payload.age <= 120:
         raise HTTPException(status_code=422, detail="Age must be between 1 and 120.")
     pathways = sorted(set(str(x).strip().lower() for x in payload.requested_pathways))
@@ -1643,6 +1665,7 @@ def participant_staff_assisted_register(
             "age_at_enrolment": payload.age,
             "age_precision": "estimated" if payload.age is not None else "unknown",
             "sex": (payload.sex or "").strip()[:20] or None,
+            "enrolment_site_id": payload.site_id,
         }],
         prefer="return=representation",
     ) or []
