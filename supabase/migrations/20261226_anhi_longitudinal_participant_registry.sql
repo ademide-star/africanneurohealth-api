@@ -649,6 +649,19 @@ create table if not exists public.anhi_participant_source_links (
     unique (source_dataset_code, source_participant_reference)
 );
 
+create table if not exists public.anhi_visit_assessment_payloads (
+    assessment_payload_id uuid primary key default gen_random_uuid(),
+    visit_id uuid not null references public.anhi_visits(visit_id),
+    pathway_code text not null check (pathway_code in ('stroke', 'cognitive')),
+    payload_schema_version text not null default '1.0',
+    assessment_data jsonb not null default '{}'::jsonb
+        check (jsonb_typeof(assessment_data) = 'object'),
+    recorded_by_role text not null
+        check (recorded_by_role in ('participant', 'researcher', 'clinician', 'admin')),
+    created_at timestamptz not null default now(),
+    unique (visit_id, pathway_code)
+);
+
 create table if not exists public.anhi_audit_events (
     audit_event_id uuid primary key default gen_random_uuid(),
     entity_table text not null,
@@ -682,6 +695,8 @@ create index if not exists anhi_profile_versions_participant_effective_idx
     on public.anhi_participant_profile_versions (participant_id, effective_from desc);
 create index if not exists anhi_pathway_participant_code_status_idx
     on public.anhi_pathway_enrolments (participant_id, pathway_code, participation_status);
+create index if not exists anhi_visit_assessment_payload_visit_idx
+    on public.anhi_visit_assessment_payloads (visit_id, pathway_code);
 create index if not exists anhi_visits_participant_date_idx
     on public.anhi_visits (participant_id, visit_date desc);
 create index if not exists anhi_visit_pathways_pathway_type_idx
@@ -723,6 +738,7 @@ declare
         'anhi_pathway_enrolments',
         'anhi_visits',
         'anhi_visit_pathways',
+        'anhi_visit_assessment_payloads',
         'anhi_follow_up_schedule',
         'anhi_follow_up_attempts',
         'anhi_blood_pressure_measurements',
