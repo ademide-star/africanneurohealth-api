@@ -455,20 +455,61 @@ Before records can be marked submitted or locked:
 - A participant's visit sequence and participant code must be unique within their defined scope.
 - The database and dashboards must display unique participant counts separately from visit counts.
 
-## 9. Implementation sequence
+## 9. Implementation sequence and current API work
 
-The first additive schema migration has now been drafted in `supabase/migrations/20261226_anhi_longitudinal_participant_registry.sql`. It includes participant/account and registration structures, saved profile versions, Stroke and Cognitive pathway enrolments, visits, pathway-specific follow-up, and the core clinical/research child tables. A disposable PostgreSQL 16 workflow applies the migration and runs a relational/security smoke test.
+The first additive schema migration is present in `supabase/migrations/20261226_anhi_longitudinal_participant_registry.sql`. It creates 31 protected ANHI tables, including participant accounts, one-time verification and recovery fields, revocable participant sessions, shared profile versions, pathway enrolments, visits, pathway-specific follow-up, and core clinical/research child tables.
 
-Remaining implementation sequence:
+A separate participant API has now been added to `main.py`. Its main routes are:
 
-1. Confirm the study's code lists, instrument versions, age eligibility, follow-up windows, diagnosis criteria, consent/retention rules, and self-registration verification/recovery policy.
-2. Review and approve the migration and apply it to the intended Supabase environment only after a verified backup and explicit release approval.
-3. Implement secure participant activation, login, sign-out, account recovery, profile retrieval, and profile update endpoints. Keep participant authentication separate from researcher/admin authentication.
-4. Implement authenticated endpoints for pathway enrolment, visit creation, pathway follow-up, results, and authorised researcher access. Keep public anonymous screening writes separate.
-5. Connect the frontend self-registration, staff-assisted registration, return-login, saved-profile, and Stroke/Cognitive follow-up journeys.
-6. Add controlled code lists, data validation, duplicate resolution, audit events, and reconciliation before importing legacy records.
+| Route | Purpose |
+|---|---|
+| `POST /participants/register/self` | Start self-registration and send an email verification code |
+| `POST /participants/register/self/verify` | Verify email and create a pending participant account |
+| `POST /research/participants/accounts` | Staff-assisted registration; returns a one-time activation code to the authorised researcher |
+| `POST /participants/activate` | Activate account and create the participant's Argon2id password |
+| `POST /participants/login` | Sign in using ANHI Participant ID and password |
+| `POST /participants/logout` | Revoke the current participant session |
+| `GET /participants/me` | Retrieve account summary, saved profile, and pathway/follow-up status |
+| `GET /participants/profile`, `PUT /participants/profile` | Retrieve or version the shared profile |
+| `GET /participants/pathways`, `GET /participants/visits` | Retrieve the participant's own pathway and visit history |
+| `POST /participants/contact/email/request`, `POST /participants/contact/email/verify` | Add and verify a recovery email after account activation |
+| `POST /participants/recovery/request`, `POST /participants/recovery/confirm` | Email-based password recovery |
+| `POST /research/participants/{participant_id}/credential-code` | Authorised identity-checked staff activation/password-recovery code issue |
+| `POST /participants/recovery/staff-confirm` | Complete staff-assisted recovery without requiring personal email |
+| `POST /research/participants/{participant_id}/enrol-pathway` | Enrol in Stroke or Cognitive pathway after configured protocol/consent checks |
+| `POST /research/pathways/{pathway_enrolment_id}/follow-ups` | Schedule a pathway-specific follow-up |
+
+Self-registration currently uses email OTP. Staff-assisted registration supports in-person activation-code handover. A phone/SMS delivery integration has not yet been added. Staff-assisted creation and pathway enrolment are restricted to authorised researchers; pathway enrolment requires the backend research protocol gate and documented consent/follow-up permission.
+
+Participant passwords are Argon2id hashes. Contact email values are encrypted using AES-GCM before storage; duplicate lookup uses a keyed HMAC. Participant sessions are eight-hour signed tokens, with only a keyed hash of the token identifier stored in the database. Logout and password recovery revoke active sessions. Password reset, verification, and activation codes are one-time and expire.
+
+### Required backend environment configuration
+
+Before enabling the participant flows in Render, configure:
+- `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY`
+- `AUTH_SECRET` (at least 32 characters)
+- `PARTICIPANT_CONTACT_ENCRYPTION_KEY` (at least 32 characters; keep stable and back it up securely for recovery of encrypted contacts)
+- Existing SMTP settings (`SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_APP_PASSWORD`, `SMTP_FROM`) for email verification and recovery
+- Existing approved research protocol/ethics environment variables before staff research registration, pathway enrolment, or follow-up scheduling
+
+The encryption key must not be committed to GitHub, placed in frontend code, or shared in chat. Rotation needs a planned re-encryption procedure; changing the key without re-encrypting stored contact data will make those records unreadable.
+
+### Validation completed
+
+- The database migration applied successfully to an isolated PostgreSQL 16 test service.
+- The participant API compiled successfully and its unit tests passed, including Argon2id hashing, contact encryption round-trip, identifier validation, PII exclusion from shared profiles, session token hashing, and participant/account binding.
+- CI definitions are `.github/workflows/validate-anhi-longitudinal-schema.yml` and `.github/workflows/validate-anhi-participant-api.yml`.
+
+### Remaining implementation sequence
+
+1. Complete the database CI rerun covering the unique verified-email constraint and full relationship smoke test.
+2. Review API security edge cases and confirm participant email/activation/recovery email delivery in a controlled test environment.
+3. Apply the migration to the intended Supabase environment only after review, verified backup, and explicit release approval.
+4. Add visit-creation and visit-submission endpoints, pathway follow-up status updates, clinical result retrieval, and staff/admin workflow endpoints.
+5. Connect the frontend self-registration, staff-assisted registration, activation, login, saved-profile, recovery, and Stroke/Cognitive follow-up journeys.
+6. Add browser-level tests and end-to-end security tests, including cross-account access denial, duplicate registration races, expired/replayed codes, and session revocation.
 7. Import a small, de-identified pilot extract and reconcile unique participant counts, visit counts, missingness, and clinical outcomes.
-8. Test participant-level split assignment and leakage checks before model training or validation.
+8. Confirm participant-level split assignment and leakage checks before model training or validation.
 9. Complete security, backup/restore, access-control, and user-acceptance tests before production use.
 
 ## 10. Design decisions to carry forward
@@ -492,15 +533,23 @@ The following are the recommended fixed design decisions:
 
 ## 11. Current implementation boundary and required next work
 
-The current backend still has a researcher-created field participant flow that generates a pseudonymous research ID and a 12-hour participant token, plus separate researcher/admin authentication. That existing field-mode token is not the persistent participant login, account recovery, or saved-profile retrieval flow specified here.
+The new participant API coexists with the existing researcher/admin authentication and the legacy researcher-created field-participant flow. The legacy flow still issues its short-lived field token for compatibility; it is not the login system for these new participant accounts.
 
-The first additive schema migration is now present in this branch:
-- `supabase/migrations/20261226_anhi_longitudinal_participant_registry.sql`
-- `supabase/tests/anhi_longitudinal_schema_smoke_test.sql`
-- `.github/workflows/validate-anhi-longitudinal-schema.yml`
+Implemented in this branch:
+- Additive 31-table Supabase migration, including revocable participant sessions and contact verification/reset fields.
+- Self-registration using email OTP, plus staff-assisted registration with a secure one-time activation-code handover.
+- Argon2id activation/password setup and participant ID/password login.
+- Email contact verification, email recovery, and identity-checked staff-assisted activation/password-recovery code issuance for participants without personal email access.
+- Session-bound participant endpoints for profile, pathway/follow-up summary, visit history, and logout.
+- Researcher-only pathway enrolment and follow-up scheduling routes with protocol/consent gates.
+- Security unit tests and isolated PostgreSQL smoke tests.
 
-The migration passed its PostgreSQL 16 disposable-database application and smoke test on 26 December 2026. This test does not apply anything to the live Supabase project. Existing `neurohealth_public_assessments` and `neurohealth_research_records` remain untouched.
+Not yet implemented or released:
+- The migration has not been applied to production Supabase.
+- Backend deployment and Render environment-secret configuration have not been completed.
+- The public frontend is not yet connected to the new account routes.
+- Phone/SMS verification, visit creation/submission, follow-up completion/missed-status updates, clinical result retrieval, and browser/end-to-end testing remain future work.
+- No existing public assessment or historical researcher data has been altered, and no model has been retrained or replaced.
 
-Still to implement: participant activation/login/recovery endpoints, secure saved-profile retrieval and version updates, pathway/visit/follow-up APIs, frontend registration and return journeys, and full application-level security tests. Participant account passwords must be created and verified with Argon2id in the backend; the SQL migration only establishes the protected storage fields and constraints.
+The new self-registration account alone is not research consent or pathway enrolment. Longitudinal follow-up begins only after the configured protocol and consent requirements are met and an authorised researcher enrols the participant in the relevant Stroke and/or Cognitive pathway.
 
-The public anonymous assessment logger remains available for genuinely anonymous interactions, but it must not be mistaken for a longitudinal registered participant account. No live database schema has been changed, no participant login/profile flow has been deployed, and no model has been retrained or replaced.
