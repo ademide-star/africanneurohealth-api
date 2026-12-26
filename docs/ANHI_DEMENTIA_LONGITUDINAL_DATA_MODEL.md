@@ -455,16 +455,21 @@ Before records can be marked submitted or locked:
 - A participant's visit sequence and participant code must be unique within their defined scope.
 - The database and dashboards must display unique participant counts separately from visit counts.
 
-## 9. Implementation sequence after design approval
+## 9. Implementation sequence
 
-1. Confirm the study's code lists, instrument versions, age eligibility, follow-up windows, diagnosis criteria, and consent/retention rules.
-2. Create and review the PostgreSQL/Supabase migrations for sites, participants, visits, follow-up tracking, and audit/provenance.
-3. Add visit-linked clinical modules: vascular measurements, cognitive tests, functional assessments, caregiver reports, clinical outcomes, and referrals.
-4. Add secure API endpoints and role-specific permissions. Keep public screening writes separate from longitudinal participant records.
-5. Add data validation and duplicate detection before importing legacy records.
-6. Import a small, de-identified pilot extract and reconcile participant counts, visit counts, missingness, and clinical outcomes.
-7. Test participant-level split assignment and leakage checks before any model training or validation.
-8. Complete access-control, backup/restore, audit, and user-acceptance tests before production use.
+The first additive schema migration has now been drafted in `supabase/migrations/20261226_anhi_longitudinal_participant_registry.sql`. It includes participant/account and registration structures, saved profile versions, Stroke and Cognitive pathway enrolments, visits, pathway-specific follow-up, and the core clinical/research child tables. A disposable PostgreSQL 16 workflow applies the migration and runs a relational/security smoke test.
+
+Remaining implementation sequence:
+
+1. Confirm the study's code lists, instrument versions, age eligibility, follow-up windows, diagnosis criteria, consent/retention rules, and self-registration verification/recovery policy.
+2. Review and approve the migration and apply it to the intended Supabase environment only after a verified backup and explicit release approval.
+3. Implement secure participant activation, login, sign-out, account recovery, profile retrieval, and profile update endpoints. Keep participant authentication separate from researcher/admin authentication.
+4. Implement authenticated endpoints for pathway enrolment, visit creation, pathway follow-up, results, and authorised researcher access. Keep public anonymous screening writes separate.
+5. Connect the frontend self-registration, staff-assisted registration, return-login, saved-profile, and Stroke/Cognitive follow-up journeys.
+6. Add controlled code lists, data validation, duplicate resolution, audit events, and reconciliation before importing legacy records.
+7. Import a small, de-identified pilot extract and reconcile unique participant counts, visit counts, missingness, and clinical outcomes.
+8. Test participant-level split assignment and leakage checks before model training or validation.
+9. Complete security, backup/restore, access-control, and user-acceptance tests before production use.
 
 ## 10. Design decisions to carry forward
 
@@ -487,15 +492,15 @@ The following are the recommended fixed design decisions:
 
 ## 11. Current implementation boundary and required next work
 
-The current backend has a researcher-created field participant flow that generates a pseudonymous research ID and a 12-hour participant token. It also has researcher/admin authentication. That is not yet the persistent participant account, self-service sign-in, account recovery, or shared-profile retrieval flow specified here. The public anonymous assessment logger is separate and should remain available for genuinely anonymous use, but it must not be mistaken for a longitudinal registered participant account.
+The current backend still has a researcher-created field participant flow that generates a pseudonymous research ID and a 12-hour participant token, plus separate researcher/admin authentication. That existing field-mode token is not the persistent participant login, account recovery, or saved-profile retrieval flow specified here.
 
-Implementation should add, after design approval:
+The first additive schema migration is now present in this branch:
+- `supabase/migrations/20261226_anhi_longitudinal_participant_registry.sql`
+- `supabase/tests/anhi_longitudinal_schema_smoke_test.sql`
+- `.github/workflows/validate-anhi-longitudinal-schema.yml`
 
-1. Database migrations for participant accounts, pending registration requests, participant profile versions, pathway enrolments, visit_pathways, and pathway-specific follow-up schedules. Support self-service and staff-assisted registration through the same identity service.
-2. Participant activation and login endpoints, separate from researcher/admin authentication and existing field-mode token issuance.
-3. Authenticated endpoints to retrieve and update the signed-in participant's saved shared profile and to retrieve their own pathway status, visits, follow-ups, and permitted results.
-4. Frontend registration, activation, login, sign-out, password recovery, and returning-participant flows.
-5. Visit creation that loads the saved profile and prompts only for the pathway module(s) due or selected.
-6. Automated security and data-integrity tests, including cross-account access denial, duplicate registration, login throttling, token expiry/revocation, profile version history, and mixed Stroke/Cognitive follow-up cases.
+The migration passed its PostgreSQL 16 disposable-database application and smoke test on 26 December 2026. This test does not apply anything to the live Supabase project. Existing `neurohealth_public_assessments` and `neurohealth_research_records` remain untouched.
 
-This document is a design specification only. No production schema, participant login, shared-profile retrieval, API endpoint, frontend workflow, or model retraining is implemented by this document.
+Still to implement: participant activation/login/recovery endpoints, secure saved-profile retrieval and version updates, pathway/visit/follow-up APIs, frontend registration and return journeys, and full application-level security tests. Participant account passwords must be created and verified with Argon2id in the backend; the SQL migration only establishes the protected storage fields and constraints.
+
+The public anonymous assessment logger remains available for genuinely anonymous interactions, but it must not be mistaken for a longitudinal registered participant account. No live database schema has been changed, no participant login/profile flow has been deployed, and no model has been retrained or replaced.
