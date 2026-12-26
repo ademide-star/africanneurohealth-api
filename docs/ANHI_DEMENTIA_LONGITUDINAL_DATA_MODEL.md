@@ -96,9 +96,21 @@ The public participant journey should support a persistent account. Registration
 
 The participant must not be asked to use their name, date of birth, telephone number, or other personal information as their password. A verified email/phone one-time code can be offered as an alternative or recovery factor where available. For participants without reliable personal email/phone access, an authorised site worker can issue a time-limited activation code after the approved identity-verification process.
 
+**Two supported registration routes (both are first-class):**
+
+1. **Self-registration:** a participant starts registration from the public ANHI app. The system creates a pending registration/account activation, verifies an approved contact method or approved alternative identity-verification route, checks for a possible existing participant using the approved duplicate-resolution process, and then creates or links the one participant record and account. The participant receives their ANHI Participant ID and sets their own password.
+2. **Staff-assisted registration:** an authorised researcher or field worker registers a participant during an approved field visit. The staff member verifies the participant according to the site's approved SOP, creates or links the same participant/account structure, and gives the participant their ANHI Participant ID plus a single-use activation code through a secure handover. The participant sets their own password. Staff must never create, view, or retain the participant's permanent password.
+
+Both routes must call the same server-side participant identity and account service and produce the same participant account, saved shared profile, pathway enrolment options, and subsequent login experience. Store registration_method (`self_service` or `staff_assisted`), registered_by_staff_code where applicable, verification_method, verification_status, and timestamps as provenance. A registration route must not create a second participant if the person already has an ANHI account.
+
+For self-registration, keep an unverified registration request separate from the active participant record until the minimum verification and duplicate checks pass. For staff-assisted registration, record the staff verifier and site. Do not automatically merge two records on name, phone number, or date of birth alone; ambiguous matches require an authorised, audited review. A participant who already has an account should recover or sign in to that account rather than start a fresh one.
+
+Registration and account activation are not, by themselves, research consent or study enrolment. Apply the approved consent and protocol requirements before collecting or using research data, scheduling research follow-up, or enabling pathway activities that require consent. Public self-screening and consented longitudinal research participation must remain clearly distinguished.
+
 **Suggested data components:**
 
-- **participant_accounts:** one account per participant, with account_id, participant_id (unique foreign key), authentication_subject_id where a managed identity provider is used, account_status (pending_activation, active, locked, disabled), created_at, activated_at, last_login_at, and credential_recovery state. Do not store a plaintext password or permanent activation code.
+- **participant_accounts:** one account per participant, with account_id, participant_id (unique foreign key), authentication_subject_id where a managed identity provider is used, account_status (pending_activation, active, locked, disabled), registration_method (self_service or staff_assisted), registered_by_staff_code where applicable, verification_method/status, created_at, activated_at, last_login_at, and credential_recovery state. Do not store a plaintext password or permanent activation code.
+- **participant_registration_requests:** short-lived pending self-registration requests, containing only the minimum data needed for contact verification and duplicate review, request status, expiry, and timestamps. Avoid creating a permanent participant row until required checks pass; delete or minimise abandoned request data according to the retention policy.
 - **participant_login_identifiers:** unique ANHI Participant ID plus optional verified email/phone login identifiers. Store verification status and timestamps; keep contact values in the restricted identity store.
 - **participant_account_events:** activation, successful/failed login, password reset, recovery, lock/unlock, and account disable events with timestamps and security-safe metadata. Do not log passwords, one-time codes, bearer tokens, or full authentication secrets.
 
@@ -108,13 +120,14 @@ Do not use the current 12-hour field-mode participant token as the long-term log
 
 **Expected registration and return journey:**
 
-1. At first registration, check whether the person already has an ANHI account using the approved duplicate-resolution process. Do not auto-merge people solely because names or dates of birth match.
-2. Create one participant record and one participant account. Generate the ANHI Participant ID and a single-use activation code.
-3. Collect the shared health profile once, save it to that participant, and record the applicable consent/protocol metadata.
-4. Activate the account; the participant sets their password or completes the approved OTP-based setup. Show/print the ANHI Participant ID and explain how to keep it private.
-5. On a later visit, the participant signs in with the ANHI Participant ID and password or verified OTP. Load the saved shared profile and current pathway/follow-up status.
-6. Let the participant review and update profile details when they change. Do not force a complete profile re-entry. Record profile changes as new versions; retain the version used for each assessment visit.
-7. Ask only for information that is genuinely new for the current visit, including visit-specific measurements and the Stroke and/or Cognitive Health modules due.
+1. Accept either self-service or authorised staff-assisted registration; record the route and verification provenance.
+2. Check whether the person already has an ANHI account using the approved duplicate-resolution process. Do not auto-merge people solely because names, phone numbers, or dates of birth match.
+3. Create or link one participant record and one participant account. Generate the ANHI Participant ID and a single-use activation code where required.
+4. Collect the shared health profile once, save it to that participant, and record applicable consent/protocol metadata before consented research activity.
+5. The participant sets their own password or completes the approved OTP-based setup. Show/print the ANHI Participant ID and explain how to keep it private.
+6. On a later visit, the participant signs in with the ANHI Participant ID and password or verified OTP. Load the saved shared profile and current Stroke/Cognitive pathway and follow-up status.
+7. Let the participant review and update profile details when they change. Do not force a complete profile re-entry. Record profile changes as new versions; retain the version used for each assessment visit.
+8. Ask only for information that is genuinely new for the current visit, including visit-specific measurements and the Stroke and/or Cognitive Health modules due.
 
 The sign-in session must be tied to the authenticated account and participant_id on the server. Never trust a participant_id sent by the browser as proof of access. Participants can access only their own profile, visits, follow-up schedule, and permitted results. Researcher access remains role-based and separately audited.
 
@@ -458,6 +471,7 @@ Before records can be marked submitted or locked:
 The following are the recommended fixed design decisions:
 
 - One persistent participant record and one participant account per person.
+- Support both self-service and authorised staff-assisted registration through one shared participant-account service.
 - Generate an ANHI Participant ID plus a separate password/OTP-based authentication factor; the ID alone never grants access.
 - Save the shared profile once, load it at return login, and version genuine profile changes.
 - One unique visit record per actual assessment encounter, with one or both pathway modules linked to it.
@@ -477,7 +491,7 @@ The current backend has a researcher-created field participant flow that generat
 
 Implementation should add, after design approval:
 
-1. Database migrations for participant accounts, participant profile versions, pathway enrolments, visit_pathways, and pathway-specific follow-up schedules.
+1. Database migrations for participant accounts, pending registration requests, participant profile versions, pathway enrolments, visit_pathways, and pathway-specific follow-up schedules. Support self-service and staff-assisted registration through the same identity service.
 2. Participant activation and login endpoints, separate from researcher/admin authentication and existing field-mode token issuance.
 3. Authenticated endpoints to retrieve and update the signed-in participant's saved shared profile and to retrieve their own pathway status, visits, follow-ups, and permitted results.
 4. Frontend registration, activation, login, sign-out, password recovery, and returning-participant flows.
