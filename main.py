@@ -2429,11 +2429,11 @@ def create_public_followup_visit(
     payload: PublicFollowupVisitCreate,
     authorization: Optional[str] = Header(default=None),
 ):
-    """First completed screen is baseline; every later completed screen is follow-up."""
+    """Save one module assessment into a visit; multiple modules can share one encounter."""
     profile = _public_followup_profile_from_request(authorization)
     assessment_type = (payload.assessment_type or "").strip().lower()
-    if assessment_type not in PUBLIC_FOLLOWUP_ASSESSMENT_TYPES:
-        raise HTTPException(status_code=422, detail="Choose stroke, cognitive or combined screening.")
+    if assessment_type not in {"stroke", "cognitive"}:
+        raise HTTPException(status_code=422, detail="Choose stroke or cognitive screening.")
     visit_date = payload.visit_date or date.today()
     if visit_date > date.today():
         raise HTTPException(status_code=422, detail="The assessment date cannot be in the future.")
@@ -2444,8 +2444,7 @@ def create_public_followup_visit(
         raise HTTPException(status_code=422, detail="Screening responses are required.")
     body_size = len(json.dumps(
         {"screening": clean_screening, "result": clean_result},
-        allow_nan=False,
-        default=str,
+        allow_nan=False, default=str,
     ))
     if body_size > 30000:
         raise HTTPException(status_code=413, detail="The screening record is too large.")
@@ -2457,10 +2456,10 @@ def create_public_followup_visit(
         except (ValueError, TypeError, AttributeError):
             raise HTTPException(status_code=422, detail="Submission ID must be a valid UUID.")
         prior_submission = _supabase_rest(
-            "neurohealth_public_followup_visits",
+            "neurohealth_public_followup_assessments",
             "GET",
             query=urlencode({
-                "select": "visit_code,visit_number,visit_type,visit_date,assessment_type",
+                "select": "assessment_code,visit_id,visit_number,visit_type,visit_date,assessment_type,attempt_number",
                 "public_profile_id": f"eq.{profile['id']}",
                 "submission_id": f"eq.{submission_id}",
                 "limit": "1",
@@ -2472,41 +2471,95 @@ def create_public_followup_visit(
                 "saved": True,
                 "duplicate_submission": True,
                 **prior_submission[0],
-                "message": "This assessment was already saved. Your follow-up history has not been duplicated.",
+                "message": "This assessment was already saved. Your visit history has not been duplicated.",
             }
 
     prior_visits = _supabase_rest(
         "neurohealth_public_followup_visits",
         "GET",
         query=urlencode({
-            "select": "visit_number,visit_date",
+            "select": "id,visit_code,visit_number,visit_type,visit_date,modules_completed",
             "public_profile_id": f"eq.{profile['id']}",
             "order": "visit_number.desc",
             "limit": "1",
         }),
         prefer="return=representation",
     ) or []
+
+    current_visit = None
     if prior_visits:
-        visit_number = int(prior_visits[0].get("visit_number", 0)) + 1
-        last_date = date.fromisoformat(str(prior_visits[0]["visit_date"])[:10])
-        if visit_date <= last_date:
+        latest = prior_visits[0]
+        last_date = date.fromisoformat(str(latest.get("visit_date"))[:10])
+        if visit_date < last_date:
             raise HTTPException(
                 status_code=409,
-                detail="This assessment date must be later than your previous completed screening. Contact support if an earlier visit needs correction.",
+                detail="This assessment date is earlier than your most recent visit. Contact support if a previous visit needs correction.",
             )
-        visit_type = "follow_up"
+        if visit_date == last_date:
+            # A person may complete stroke and cognitive assessments during
+            # the same encounter. Add the module to that visit, not a new visit.
+            current_visit = latest
+            visit_number = int(latest.get("visit_number", 0))
+            visit_type = latest.get("visit_type", "follow_up")
+        else:
+            visit_number = int(latest.get("visit_number", 0)) + 1
+            visit_type = "follow_up"
     else:
         visit_number = 1
         visit_type = "baseline"
 
-    visit_code = "ANHI-V-" + uuid.uuid4().hex[:16].upper()
-    row = {
-        "visit_code": visit_code,
+    if current_visit is None:
+        visit_code = "ANHI-V-" + uuid.uuid4().hex[:16].upper()
+        created_visits = _supabase_rest(
+            "neurohealth_public_followup_visits",
+            "POST",
+            [{
+                "visit_code": visit_code,
+                "public_profile_id": profile["id"],
+                "visit_number": visit_number,
+                "visit_type": visit_type,
+                "visit_date": visit_date.isoformat(),
+                "modules_completed": [assessment_type],
+            }],
+            prefer="return=representation",
+        ) or []
+        if not created_visits:
+            raise HTTPException(status_code=502, detail="The visit could not be created.")
+        current_visit = created_visits[0]
+    else:
+        modules = sorted(set(current_visit.get("modules_completed") or []) | {assessment_type})
+        _supabase_rest(
+            "neurohealth_public_followup_visits",
+            "PATCH",
+            {"modules_completed": modules},
+            query=urlencode({"id": f"eq.{current_visit['id']}"}),
+            prefer="return=minimal",
+        )
+
+    attempts = _supabase_rest(
+        "neurohealth_public_followup_assessments",
+        "GET",
+        query=urlencode({
+            "select": "attempt_number",
+            "public_profile_id": f"eq.{profile['id']}",
+            "visit_id": f"eq.{current_visit['id']}",
+            "assessment_type": f"eq.{assessment_type}",
+            "order": "attempt_number.desc",
+            "limit": "1",
+        }),
+        prefer="return=representation",
+    ) or []
+    attempt_number = int(attempts[0].get("attempt_number", 0)) + 1 if attempts else 1
+    assessment_code = "ANHI-A-" + uuid.uuid4().hex[:16].upper()
+    assessment_row = {
+        "assessment_code": assessment_code,
         "public_profile_id": profile["id"],
+        "visit_id": current_visit["id"],
         "visit_number": visit_number,
         "visit_type": visit_type,
         "visit_date": visit_date.isoformat(),
         "assessment_type": assessment_type,
+        "attempt_number": attempt_number,
         "screening_data_json": clean_screening,
         "result_data_json": clean_result if isinstance(clean_result, dict) else {},
         "instrument_name": (payload.instrument_name or "").strip()[:120] or None,
@@ -2516,9 +2569,9 @@ def create_public_followup_visit(
         "submission_id": submission_id or None,
     }
     _supabase_rest(
-        "neurohealth_public_followup_visits",
+        "neurohealth_public_followup_assessments",
         "POST",
-        [row],
+        [assessment_row],
         prefer="return=minimal",
     )
     _supabase_rest(
@@ -2528,19 +2581,24 @@ def create_public_followup_visit(
         query=urlencode({"id": f"eq.{profile['id']}"}),
         prefer="return=minimal",
     )
+
     return {
         "saved": True,
         "duplicate_submission": False,
         "public_code": profile.get("public_code"),
-        "visit_code": visit_code,
+        "visit_code": current_visit.get("visit_code"),
+        "visit_id": current_visit.get("id"),
+        "assessment_code": assessment_code,
         "visit_number": visit_number,
         "visit_type": visit_type,
         "visit_date": visit_date.isoformat(),
         "assessment_type": assessment_type,
+        "attempt_number": attempt_number,
+        "modules_completed": sorted(set(current_visit.get("modules_completed") or []) | {assessment_type}),
         "message": (
-            "Your first screening has been saved as your baseline."
+            "Your first screening visit has been saved as your baseline."
             if visit_type == "baseline"
-            else "Welcome back. This screening has been saved as a follow-up and linked to your previous record."
+            else "Welcome back. This visit has been saved as a follow-up and linked to your previous record."
         ),
     }
 
@@ -2552,25 +2610,42 @@ def get_public_followup_timeline(authorization: Optional[str] = Header(default=N
         "neurohealth_public_followup_visits",
         "GET",
         query=urlencode({
-            "select": (
-                "visit_code,visit_number,visit_type,visit_date,assessment_type,"
-                "screening_data_json,result_data_json,instrument_name,instrument_version,"
-                "model_name,model_version,created_at"
-            ),
+            "select": "id,visit_code,visit_number,visit_type,visit_date,modules_completed,created_at",
             "public_profile_id": f"eq.{profile['id']}",
             "order": "visit_number.asc",
             "limit": "200",
         }),
         prefer="return=representation",
     ) or []
+    assessments = _supabase_rest(
+        "neurohealth_public_followup_assessments",
+        "GET",
+        query=urlencode({
+            "select": (
+                "assessment_code,visit_id,visit_number,visit_type,visit_date,assessment_type,"
+                "attempt_number,screening_data_json,result_data_json,instrument_name,"
+                "instrument_version,model_name,model_version,created_at"
+            ),
+            "public_profile_id": f"eq.{profile['id']}",
+            "order": "visit_number.asc,created_at.asc",
+            "limit": "500",
+        }),
+        prefer="return=representation",
+    ) or []
+    by_visit = {}
+    for assessment in assessments:
+        by_visit.setdefault(assessment.get("visit_id"), []).append(assessment)
+    for visit in visits:
+        visit["assessments"] = by_visit.get(visit.get("id"), [])
     return {
         "public_code": profile.get("public_code"),
         "visit_count": len(visits),
+        "assessment_count": len(assessments),
         "visits": visits,
         "note": (
             "These are screening records over time, not medical diagnoses. "
-            "Changes between scores should be interpreted with the assessment instrument, "
-            "language version, education, health status and clinical context in mind."
+            "Stroke and cognitive modules completed during the same encounter are grouped "
+            "under one visit. Changes between scores require interpretation in clinical context."
         ),
     }
 
