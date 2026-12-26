@@ -2270,6 +2270,334 @@ def get_longitudinal_summary(authorization: Optional[str] = Header(default=None)
     }
 
 
+
+# ═══════════════════════════════════════════════════════════════════════
+# PUBLIC SELF-SERVICE FOLLOW-UP
+# A returning individual can resume their own screening history without
+# creating a named patient record or joining the restricted ANHRL cohort.
+# A high-entropy bearer key is issued once and stored only as an HMAC.
+# ═══════════════════════════════════════════════════════════════════════
+
+PUBLIC_FOLLOWUP_ASSESSMENT_TYPES = {"stroke", "cognitive", "combined"}
+PUBLIC_FOLLOWUP_STATUSES = {"active", "withdrawn"}
+
+
+class PublicFollowupEnrolmentCreate(BaseModel):
+    followup_consent_confirmed: bool
+    privacy_notice_version: str
+    country: str
+    african_subregion: Optional[str] = None
+    state_province: Optional[str] = None
+    preferred_language: Optional[str] = None
+
+
+class PublicFollowupVisitCreate(BaseModel):
+    assessment_type: str
+    visit_date: Optional[date] = None
+    screening_data: dict
+    result_data: Optional[dict] = None
+    instrument_name: Optional[str] = None
+    instrument_version: Optional[str] = None
+    model_name: Optional[str] = None
+    model_version: Optional[str] = None
+    submission_id: Optional[str] = None
+
+
+def _public_followup_token_digest(token: str) -> str:
+    secret = os.getenv("AUTH_SECRET", "").strip()
+    if len(secret) < 32:
+        raise HTTPException(
+            status_code=503,
+            detail="Secure return access is not configured. Please contact the platform administrator.",
+        )
+    return hmac.new(
+        secret.encode("utf-8"),
+        token.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _public_followup_profile_from_request(authorization: Optional[str]) -> dict:
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(
+            status_code=401,
+            detail="Your private return code is required to open your previous screening record.",
+        )
+    token = authorization.split(" ", 1)[1].strip()
+    if len(token) < 40 or len(token) > 200:
+        raise HTTPException(status_code=401, detail="The return code is invalid.")
+    digest = _public_followup_token_digest(token)
+    rows = _supabase_rest(
+        "neurohealth_public_followup_profiles",
+        "GET",
+        query=urlencode({
+            "select": (
+                "id,public_code,country,african_subregion,state_province,"
+                "preferred_language,follow_up_status,created_at,last_visit_at"
+            ),
+            "access_token_hash": f"eq.{digest}",
+            "limit": "1",
+        }),
+        prefer="return=representation",
+    ) or []
+    if not rows:
+        raise HTTPException(
+            status_code=401,
+            detail="The return code was not recognised. Check the code saved after your first assessment.",
+        )
+    profile = rows[0]
+    if profile.get("follow_up_status") != "active":
+        raise HTTPException(
+            status_code=403,
+            detail="This follow-up record is no longer active.",
+        )
+    return profile
+
+
+@app.post("/public/followup/enrol")
+def create_public_followup_profile(payload: PublicFollowupEnrolmentCreate):
+    """Create a private, pseudonymous self-service record for future public screening."""
+    if payload.followup_consent_confirmed is not True:
+        raise HTTPException(
+            status_code=422,
+            detail="Please confirm that you understand and agree to the follow-up privacy notice.",
+        )
+    notice_version = (payload.privacy_notice_version or "").strip()[:80]
+    country = (payload.country or "").strip()[:100]
+    if not notice_version:
+        raise HTTPException(status_code=422, detail="The current privacy notice version is required.")
+    if not country:
+        raise HTTPException(status_code=422, detail="Select your country.")
+    if payload.state_province and len(payload.state_province) > 100:
+        raise HTTPException(status_code=422, detail="State or province is too long.")
+    if payload.african_subregion and len(payload.african_subregion) > 100:
+        raise HTTPException(status_code=422, detail="African subregion is too long.")
+
+    # The bearer token contains 256 bits of random entropy. Only its keyed
+    # digest is stored in Supabase; the raw token is returned once.
+    access_token = secrets.token_urlsafe(32)
+    token_digest = _public_followup_token_digest(access_token)
+    public_code = "ANHI-" + secrets.token_hex(5).upper()
+    row = {
+        "public_code": public_code,
+        "access_token_hash": token_digest,
+        "country": country,
+        "african_subregion": (payload.african_subregion or "").strip()[:100] or None,
+        "state_province": (payload.state_province or "").strip()[:100] or None,
+        "preferred_language": (payload.preferred_language or "").strip()[:40] or None,
+        "follow_up_status": "active",
+        "followup_consent_confirmed": True,
+        "privacy_notice_version": notice_version,
+    }
+    _supabase_rest(
+        "neurohealth_public_followup_profiles",
+        "POST",
+        [row],
+        prefer="return=minimal",
+    )
+    return {
+        "created": True,
+        "public_code": public_code,
+        "return_access_token": access_token,
+        "token_delivery": "shown_once_to_user",
+        "message": (
+            "Save your private return code securely. On this device, the application can "
+            "remember it only after you choose that option. You will need it to retrieve "
+            "your previous screening history on another device. ANHI does not need your name "
+            "or phone number for this private follow-up record."
+        ),
+    }
+
+
+@app.get("/public/followup/me")
+def get_public_followup_profile(authorization: Optional[str] = Header(default=None)):
+    profile = _public_followup_profile_from_request(authorization)
+    return {
+        "public_code": profile.get("public_code"),
+        "country": profile.get("country"),
+        "african_subregion": profile.get("african_subregion"),
+        "state_province": profile.get("state_province"),
+        "preferred_language": profile.get("preferred_language"),
+        "follow_up_status": profile.get("follow_up_status"),
+        "created_at": profile.get("created_at"),
+        "last_visit_at": profile.get("last_visit_at"),
+    }
+
+
+@app.post("/public/followup/visits")
+def create_public_followup_visit(
+    payload: PublicFollowupVisitCreate,
+    authorization: Optional[str] = Header(default=None),
+):
+    """First completed screen is baseline; every later completed screen is follow-up."""
+    profile = _public_followup_profile_from_request(authorization)
+    assessment_type = (payload.assessment_type or "").strip().lower()
+    if assessment_type not in PUBLIC_FOLLOWUP_ASSESSMENT_TYPES:
+        raise HTTPException(status_code=422, detail="Choose stroke, cognitive or combined screening.")
+    visit_date = payload.visit_date or date.today()
+    if visit_date > date.today():
+        raise HTTPException(status_code=422, detail="The assessment date cannot be in the future.")
+
+    clean_screening = _public_clean_value(payload.screening_data or {})
+    clean_result = _public_clean_value(payload.result_data or {})
+    if not isinstance(clean_screening, dict) or not clean_screening:
+        raise HTTPException(status_code=422, detail="Screening responses are required.")
+    body_size = len(json.dumps(
+        {"screening": clean_screening, "result": clean_result},
+        allow_nan=False,
+        default=str,
+    ))
+    if body_size > 30000:
+        raise HTTPException(status_code=413, detail="The screening record is too large.")
+
+    submission_id = (payload.submission_id or "").strip()
+    if submission_id:
+        try:
+            submission_id = str(uuid.UUID(submission_id))
+        except (ValueError, TypeError, AttributeError):
+            raise HTTPException(status_code=422, detail="Submission ID must be a valid UUID.")
+        prior_submission = _supabase_rest(
+            "neurohealth_public_followup_visits",
+            "GET",
+            query=urlencode({
+                "select": "visit_code,visit_number,visit_type,visit_date,assessment_type",
+                "public_profile_id": f"eq.{profile['id']}",
+                "submission_id": f"eq.{submission_id}",
+                "limit": "1",
+            }),
+            prefer="return=representation",
+        ) or []
+        if prior_submission:
+            return {
+                "saved": True,
+                "duplicate_submission": True,
+                **prior_submission[0],
+                "message": "This assessment was already saved. Your follow-up history has not been duplicated.",
+            }
+
+    prior_visits = _supabase_rest(
+        "neurohealth_public_followup_visits",
+        "GET",
+        query=urlencode({
+            "select": "visit_number,visit_date",
+            "public_profile_id": f"eq.{profile['id']}",
+            "order": "visit_number.desc",
+            "limit": "1",
+        }),
+        prefer="return=representation",
+    ) or []
+    if prior_visits:
+        visit_number = int(prior_visits[0].get("visit_number", 0)) + 1
+        last_date = date.fromisoformat(str(prior_visits[0]["visit_date"])[:10])
+        if visit_date <= last_date:
+            raise HTTPException(
+                status_code=409,
+                detail="This assessment date must be later than your previous completed screening. Contact support if an earlier visit needs correction.",
+            )
+        visit_type = "follow_up"
+    else:
+        visit_number = 1
+        visit_type = "baseline"
+
+    visit_code = "ANHI-V-" + uuid.uuid4().hex[:16].upper()
+    row = {
+        "visit_code": visit_code,
+        "public_profile_id": profile["id"],
+        "visit_number": visit_number,
+        "visit_type": visit_type,
+        "visit_date": visit_date.isoformat(),
+        "assessment_type": assessment_type,
+        "screening_data_json": clean_screening,
+        "result_data_json": clean_result if isinstance(clean_result, dict) else {},
+        "instrument_name": (payload.instrument_name or "").strip()[:120] or None,
+        "instrument_version": (payload.instrument_version or "").strip()[:80] or None,
+        "model_name": (payload.model_name or "").strip()[:120] or None,
+        "model_version": (payload.model_version or "").strip()[:80] or None,
+        "submission_id": submission_id or None,
+    }
+    _supabase_rest(
+        "neurohealth_public_followup_visits",
+        "POST",
+        [row],
+        prefer="return=minimal",
+    )
+    _supabase_rest(
+        "neurohealth_public_followup_profiles",
+        "PATCH",
+        {"last_visit_at": visit_date.isoformat()},
+        query=urlencode({"id": f"eq.{profile['id']}"}),
+        prefer="return=minimal",
+    )
+    return {
+        "saved": True,
+        "duplicate_submission": False,
+        "public_code": profile.get("public_code"),
+        "visit_code": visit_code,
+        "visit_number": visit_number,
+        "visit_type": visit_type,
+        "visit_date": visit_date.isoformat(),
+        "assessment_type": assessment_type,
+        "message": (
+            "Your first screening has been saved as your baseline."
+            if visit_type == "baseline"
+            else "Welcome back. This screening has been saved as a follow-up and linked to your previous record."
+        ),
+    }
+
+
+@app.get("/public/followup/timeline")
+def get_public_followup_timeline(authorization: Optional[str] = Header(default=None)):
+    profile = _public_followup_profile_from_request(authorization)
+    visits = _supabase_rest(
+        "neurohealth_public_followup_visits",
+        "GET",
+        query=urlencode({
+            "select": (
+                "visit_code,visit_number,visit_type,visit_date,assessment_type,"
+                "screening_data_json,result_data_json,instrument_name,instrument_version,"
+                "model_name,model_version,created_at"
+            ),
+            "public_profile_id": f"eq.{profile['id']}",
+            "order": "visit_number.asc",
+            "limit": "200",
+        }),
+        prefer="return=representation",
+    ) or []
+    return {
+        "public_code": profile.get("public_code"),
+        "visit_count": len(visits),
+        "visits": visits,
+        "note": (
+            "These are screening records over time, not medical diagnoses. "
+            "Changes between scores should be interpreted with the assessment instrument, "
+            "language version, education, health status and clinical context in mind."
+        ),
+    }
+
+
+@app.post("/public/followup/withdraw")
+def withdraw_public_followup_record(authorization: Optional[str] = Header(default=None)):
+    profile = _public_followup_profile_from_request(authorization)
+    _supabase_rest(
+        "neurohealth_public_followup_profiles",
+        "PATCH",
+        {
+            "follow_up_status": "withdrawn",
+            "access_token_hash": None,
+            "withdrawn_at": datetime.now(timezone.utc).isoformat(),
+        },
+        query=urlencode({"id": f"eq.{profile['id']}"}),
+        prefer="return=minimal",
+    )
+    return {
+        "withdrawn": True,
+        "message": (
+            "Further self-service follow-up has been disabled. Previously stored records "
+            "remain subject to the published retention and deletion policy."
+        ),
+    }
+
+
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=8000)
