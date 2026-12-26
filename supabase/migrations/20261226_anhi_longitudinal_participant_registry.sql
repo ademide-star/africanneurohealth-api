@@ -175,6 +175,11 @@ create table if not exists public.anhi_participant_contacts (
 create unique index if not exists anhi_one_primary_contact_per_type_idx
     on public.anhi_participant_contacts (participant_id, contact_type)
     where is_primary and verification_status = 'verified';
+create unique index if not exists anhi_unique_verified_primary_email_idx
+    on public.anhi_participant_contacts (contact_lookup_hmac)
+    where contact_type = 'email'
+      and is_primary
+      and verification_status = 'verified';
 
 create table if not exists public.anhi_participant_accounts (
     account_id uuid primary key default gen_random_uuid(),
