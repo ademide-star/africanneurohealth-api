@@ -7,15 +7,16 @@ from anhi_visits import _clean_payload, _classify_pathway_assessment, _consent_a
 
 class ANHILongitudinalVisitTests(unittest.TestCase):
     def test_baseline_requires_granted_consent_but_not_future_follow_up_opt_in(self):
-        consent = [{"consent_decision": "granted", "follow_up_permission": False}]
-        self.assertTrue(_consent_allows_assessment(consent, requires_follow_up=False))
-        self.assertFalse(_consent_allows_assessment(consent, requires_follow_up=True))
+        consent = [{"consent_decision": "granted", "approved_data_use_scopes": ["stroke"], "follow_up_permission": False}]
+        self.assertTrue(_consent_allows_assessment(consent, "stroke", requires_follow_up=False))
+        self.assertFalse(_consent_allows_assessment(consent, "stroke", requires_follow_up=True))
+        self.assertFalse(_consent_allows_assessment(consent, "cognitive", requires_follow_up=False))
 
     def test_declined_or_withdrawn_consent_blocks_assessment(self):
         for decision in ("refused", "withdrawn", "not_applicable"):
             with self.subTest(decision=decision):
-                consent = [{"consent_decision": decision, "follow_up_permission": True}]
-                self.assertFalse(_consent_allows_assessment(consent, requires_follow_up=False))
+                consent = [{"consent_decision": decision, "approved_data_use_scopes": ["stroke"], "follow_up_permission": True}]
+                self.assertFalse(_consent_allows_assessment(consent, "stroke", requires_follow_up=False))
 
     def test_first_pathway_visit_is_baseline(self):
         self.assertEqual(_classify_pathway_assessment([]), "baseline")
