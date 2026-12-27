@@ -2,7 +2,7 @@
 -- Executed only against the disposable PostgreSQL service in GitHub Actions.
 \set ON_ERROR_STOP on
 
-do $
+do $security$
 declare
     protected_count integer;
     table_name text;
@@ -57,7 +57,7 @@ begin
                 privilege_name;
         end if;
     end loop;
-end $;
+end $security$;
 
 begin;
 
@@ -433,7 +433,7 @@ join public.anhi_pathway_enrolments pe
 where p.participant_code = 'ANH-TEST-0001' and v.visit_sequence = 3;
 
 -- A Cognitive payload on a Stroke-only visit must fail the composite foreign key.
-do $
+do $pathway$
 begin
     begin
         insert into public.anhi_visit_assessment_payloads (
@@ -448,6 +448,6 @@ begin
     exception when foreign_key_violation then
         null;
     end;
-end $;
+end $pathway$;
 
 rollback;
