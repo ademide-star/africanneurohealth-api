@@ -25,6 +25,30 @@ class ParticipantSecurityTests(unittest.TestCase):
         )
         self.assertFalse(payload.follow_up_permission)
 
+    def test_follow_up_scheduling_requires_separate_opt_in(self):
+        calls = []
+
+        def fake_supabase(table, method="GET", payload=None, query="", prefer="return=representation"):
+            calls.append((table, method))
+            if table == "anhi_pathway_enrolments":
+                return [{"participant_id": "participant-1", "membership_id": None}]
+            if table == "anhi_participant_consents":
+                return [{"consent_decision": "granted", "follow_up_permission": False}]
+            return []
+
+        due_date = (main.datetime.now(main.timezone.utc).date() + main.timedelta(days=1)).isoformat()
+        payload = main.ParticipantFollowUpScheduleRequest(
+            follow_up_sequence=1,
+            planned_due_date=due_date,
+        )
+        with patch.object(main, "_protocol_collection_status", return_value={"collection_enabled": True}), \\
+             patch.object(main, "_require_researcher", return_value={"sub": "researcher-1"}), \\
+             patch.object(main, "_supabase_rest", side_effect=fake_supabase):
+            with self.assertRaises(main.HTTPException) as error:
+                main.participant_schedule_follow_up("enrolment-1", payload, "Bearer test")
+        self.assertEqual(error.exception.status_code, 403)
+        self.assertNotIn(("anhi_follow_up_schedule", "POST"), calls)
+
     def test_email_normalization_and_validation(self):
         self.assertEqual(main._participant_normalize_email("  PERSON@Example.COM "), "person@example.com")
         with self.assertRaises(main.HTTPException) as error:
