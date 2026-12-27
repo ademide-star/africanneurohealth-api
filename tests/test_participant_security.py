@@ -17,6 +17,14 @@ class ParticipantSecurityTests(unittest.TestCase):
     def tearDown(self):
         self.env.stop()
 
+    def test_pathway_enrolment_defaults_to_no_future_follow_up_permission(self):
+        payload = main.ParticipantPathwayEnrolmentRequest(
+            pathway_code="stroke",
+            consent_confirmed=True,
+            consent_version="approved-v1",
+        )
+        self.assertFalse(payload.follow_up_permission)
+
     def test_email_normalization_and_validation(self):
         self.assertEqual(main._participant_normalize_email("  PERSON@Example.COM "), "person@example.com")
         with self.assertRaises(main.HTTPException) as error:
