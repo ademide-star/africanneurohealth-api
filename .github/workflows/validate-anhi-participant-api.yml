@@ -1,0 +1,46 @@
+name: Validate ANHI participant API
+
+on:
+  pull_request:
+    paths:
+      - "main.py"
+      - "requirements.txt"
+      - "tests/**"
+      - "render.yaml"
+      - ".github/workflows/validate-anhi-participant-api.yml"
+  push:
+    branches:
+      - "docs/anhi-dementia-longitudinal-data-design"
+    paths:
+      - "main.py"
+      - "requirements.txt"
+      - "tests/**"
+      - "render.yaml"
+      - ".github/workflows/validate-anhi-participant-api.yml"
+
+jobs:
+  participant-api-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Compile backend and tests
+        run: python -m compileall -q main.py tests
+
+      - name: Run participant security tests
+        env:
+          AUTH_SECRET: "test-auth-secret-with-at-least-thirty-two-bytes"
+          PARTICIPANT_CONTACT_ENCRYPTION_KEY: "test-contact-encryption-secret-with-at-least-thirty-two-bytes"
+        run: python -m unittest discover -s tests -p "test_*.py" -v

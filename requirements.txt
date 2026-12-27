@@ -7,3 +7,5 @@ pandas==2.2.3
 numpy==2.2.6
 scikit-learn==1.8.0
 python-multipart==0.0.9
+argon2-cffi>=23.1.0,<26
+cryptography>=42.0.8,<47
