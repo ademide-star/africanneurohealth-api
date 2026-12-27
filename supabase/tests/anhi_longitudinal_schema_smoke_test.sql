@@ -406,21 +406,48 @@ begin
     end;
 end $$;
 
--- A pathway payload must belong to a pathway actually recorded for that visit.
-do $$
+-- Create an unscheduled visit with a Stroke pathway only.
+insert into public.anhi_visits (
+    participant_id, membership_id, visit_sequence, profile_version_id,
+    visit_date, site_id, visit_completion_status, submitted_at
+)
+select p.participant_id, m.membership_id, 3, pv.profile_version_id,
+       current_date + 180, :'test_site_id', 'submitted', now()
+from public.anhi_participants p
+join public.anhi_participant_cohort_memberships m
+  on m.participant_id = p.participant_id
+join public.anhi_participant_profile_versions pv
+  on pv.participant_id = p.participant_id and pv.effective_to is null
+where p.participant_code = 'ANH-TEST-0001';
+
+insert into public.anhi_visit_pathways (
+    visit_id, participant_id, pathway_enrolment_id, pathway_code,
+    pathway_assessment_type, pathway_completion_status
+)
+select v.visit_id, v.participant_id, pe.pathway_enrolment_id,
+       'stroke', 'unscheduled', 'submitted'
+from public.anhi_visits v
+join public.anhi_participants p on p.participant_id = v.participant_id
+join public.anhi_pathway_enrolments pe
+  on pe.participant_id = p.participant_id and pe.pathway_code = 'stroke'
+where p.participant_code = 'ANH-TEST-0001' and v.visit_sequence = 3;
+
+-- A Cognitive payload on a Stroke-only visit must fail the composite foreign key.
+do $
 begin
     begin
         insert into public.anhi_visit_assessment_payloads (
             visit_id, pathway_code, payload_schema_version,
             assessment_data, recorded_by_role
-        ) values (
-            :'test_baseline_visit_id', 'invalid_pathway', '1.0',
-            '{}'::jsonb, 'researcher'
-        );
+        )
+        select v.visit_id, 'cognitive', '1.0', '{}'::jsonb, 'researcher'
+        from public.anhi_visits v
+        join public.anhi_participants p on p.participant_id = v.participant_id
+        where p.participant_code = 'ANH-TEST-0001' and v.visit_sequence = 3;
         raise exception 'Payload without a matching visit pathway was accepted';
-    exception when foreign_key_violation or check_violation then
+    exception when foreign_key_violation then
         null;
     end;
-end $$;
+end $;
 
 rollback;
