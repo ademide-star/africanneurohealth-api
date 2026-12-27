@@ -41,11 +41,11 @@ class ParticipantSecurityTests(unittest.TestCase):
             follow_up_sequence=1,
             planned_due_date=due_date,
         )
-        with patch.object(main, "_protocol_collection_status", return_value={"collection_enabled": True}), \\
-             patch.object(main, "_require_researcher", return_value={"sub": "researcher-1"}), \\
-             patch.object(main, "_supabase_rest", side_effect=fake_supabase):
-            with self.assertRaises(main.HTTPException) as error:
-                main.participant_schedule_follow_up("enrolment-1", payload, "Bearer test")
+        with patch.object(main, "_protocol_collection_status", return_value={"collection_enabled": True}):
+            with patch.object(main, "_require_researcher", return_value={"sub": "researcher-1"}):
+                with patch.object(main, "_supabase_rest", side_effect=fake_supabase):
+                    with self.assertRaises(main.HTTPException) as error:
+                        main.participant_schedule_follow_up("enrolment-1", payload, "Bearer test")
         self.assertEqual(error.exception.status_code, 403)
         self.assertNotIn(("anhi_follow_up_schedule", "POST"), calls)
 
