@@ -107,7 +107,15 @@ create table if not exists public.anhi_participant_consents (
         foreign key (membership_id, participant_id)
         references public.anhi_participant_cohort_memberships(membership_id, participant_id),
     check (withdrawal_effective_date is null
-        or consent_decision = 'withdrawn')
+        or consent_decision = 'withdrawn'),
+    check (
+        consent_decision = 'granted'
+        or (
+            cardinality(approved_data_use_scopes) = 0
+            and not follow_up_permission
+            and not data_sharing_permission
+        )
+    )
 );
 
 create table if not exists public.anhi_participant_registration_requests (
@@ -356,7 +364,8 @@ create table if not exists public.anhi_visit_pathways (
         foreign key (pathway_enrolment_id, participant_id, pathway_code)
         references public.anhi_pathway_enrolments(pathway_enrolment_id, participant_id, pathway_code),
     unique (visit_id, pathway_enrolment_id),
-    unique (visit_pathway_id, pathway_enrolment_id)
+    unique (visit_pathway_id, pathway_enrolment_id),
+    unique (visit_id, pathway_code)
 );
 create unique index if not exists anhi_one_baseline_per_pathway_idx
     on public.anhi_visit_pathways (pathway_enrolment_id)
@@ -646,7 +655,11 @@ create table if not exists public.anhi_participant_source_links (
     verified_by_staff_code text,
     verified_at timestamptz,
     created_at timestamptz not null default now(),
-    unique (source_dataset_code, source_participant_reference)
+    unique (source_dataset_code, source_participant_reference),
+    check (
+        mapping_status <> 'verified'
+        or (verified_by_staff_code is not null and verified_at is not null)
+    )
 );
 
 create table if not exists public.anhi_visit_assessment_payloads (
@@ -659,7 +672,10 @@ create table if not exists public.anhi_visit_assessment_payloads (
     recorded_by_role text not null
         check (recorded_by_role in ('participant', 'researcher', 'clinician', 'admin')),
     created_at timestamptz not null default now(),
-    unique (visit_id, pathway_code)
+    unique (visit_id, pathway_code),
+    constraint anhi_payload_visit_pathway_fk
+        foreign key (visit_id, pathway_code)
+        references public.anhi_visit_pathways(visit_id, pathway_code)
 );
 
 create table if not exists public.anhi_audit_events (
