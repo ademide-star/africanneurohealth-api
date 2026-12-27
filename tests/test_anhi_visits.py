@@ -1,10 +1,30 @@
 import unittest
 
 import main
-from anhi_visits import _clean_payload
+from anhi_visits import _clean_payload, _classify_pathway_assessment
 
 
 class ANHILongitudinalVisitTests(unittest.TestCase):
+    def test_first_pathway_visit_is_baseline(self):
+        self.assertEqual(_classify_pathway_assessment([]), "baseline")
+
+    def test_completed_pathway_visit_makes_next_visit_follow_up(self):
+        self.assertEqual(
+            _classify_pathway_assessment([{"pathway_completion_status": "submitted"}]),
+            "follow_up",
+        )
+        self.assertEqual(
+            _classify_pathway_assessment([{"pathway_completion_status": "locked"}]),
+            "follow_up",
+        )
+
+    def test_unfinished_pathway_visit_blocks_new_visit(self):
+        for status in ("planned", "in_progress", "not_completed"):
+            with self.subTest(status=status):
+                with self.assertRaises(main.HTTPException) as error:
+                    _classify_pathway_assessment([{"pathway_completion_status": status}])
+                self.assertEqual(error.exception.status_code, 409)
+
     def test_visit_routes_are_registered(self):
         paths = {route.path for route in main.app.routes}
         self.assertIn("/participants/visits", paths)
