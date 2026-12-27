@@ -31,9 +31,9 @@ class ParticipantSecurityTests(unittest.TestCase):
         def fake_supabase(table, method="GET", payload=None, query="", prefer="return=representation"):
             calls.append((table, method))
             if table == "anhi_pathway_enrolments":
-                return [{"participant_id": "participant-1", "membership_id": None}]
+                return [{"participant_id": "participant-1", "membership_id": None, "pathway_code": "stroke"}]
             if table == "anhi_participant_consents":
-                return [{"consent_decision": "granted", "follow_up_permission": False}]
+                return [{"consent_decision": "granted", "follow_up_permission": False, "approved_data_use_scopes": ["stroke"]}]
             return []
 
         due_date = (main.datetime.now(main.timezone.utc).date() + main.timedelta(days=1)).isoformat()
