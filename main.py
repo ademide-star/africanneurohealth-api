@@ -3515,10 +3515,6 @@ def save_research_outcome(
     }
 
 
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
-
 # Register the additive ANHI visit API after all shared auth/storage helpers exist.
 from anhi_visits import register_anhi_visit_routes
 register_anhi_visit_routes(
@@ -3529,3 +3525,8 @@ register_anhi_visit_routes(
     _participant_now,
     _protocol_collection_status,
 )
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8000)
