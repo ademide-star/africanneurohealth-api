@@ -962,7 +962,7 @@ class ParticipantPathwayEnrolmentRequest(BaseModel):
     consent_version: str
     consent_date: Optional[str] = None
     approved_data_use_scopes: list[str] = Field(default_factory=list)
-    follow_up_permission: bool = True
+    follow_up_permission: bool = False
     data_sharing_permission: bool = False
     cohort_id: Optional[str] = None
 
@@ -1015,22 +1015,6 @@ class ParticipantRecoveryConfirm(BaseModel):
     email: str
     recovery_code: str
     new_password: str
-
-
-class ParticipantPathwayEnrolmentRequest(BaseModel):
-    pathway_code: str
-    consent_confirmed: bool
-    consent_version: str
-    consent_date: Optional[str] = None
-    approved_data_use_scopes: list[str] = Field(default_factory=list)
-    follow_up_permission: bool = True
-    data_sharing_permission: bool = False
-    cohort_id: Optional[str] = None
-
-
-class ParticipantFollowUpScheduleRequest(BaseModel):
-    follow_up_sequence: int
-    planned_due_date: str
 
 
 class ResearcherAccessRequest(BaseModel):
@@ -2517,8 +2501,8 @@ def participant_research_enrol_pathway(
     pathway = payload.pathway_code.strip().lower()
     if pathway not in _PARTICIPANT_ALLOWED_PATHWAYS:
         raise HTTPException(status_code=422, detail="Pathway must be stroke or cognitive.")
-    if not payload.consent_confirmed or not payload.follow_up_permission:
-        raise HTTPException(status_code=403, detail="Documented consent and follow-up permission are required before pathway enrolment.")
+    if not payload.consent_confirmed:
+        raise HTTPException(status_code=403, detail="Documented consent is required before pathway enrolment.")
     expected_consent = os.getenv("STUDY_CONSENT_VERSION", "").strip()
     expected_protocol = os.getenv("STUDY_PROTOCOL_VERSION", "").strip()
     if not expected_consent or payload.consent_version.strip() != expected_consent:
@@ -2589,7 +2573,7 @@ def participant_research_enrol_pathway(
             "consent_date": consent_date,
             "consent_decision": "granted",
             "approved_data_use_scopes": payload.approved_data_use_scopes,
-            "follow_up_permission": True,
+            "follow_up_permission": bool(payload.follow_up_permission),
             "data_sharing_permission": bool(payload.data_sharing_permission),
             "staff_witness_code": str(researcher.get("sub", "researcher"))[:120],
         }],
@@ -2642,7 +2626,7 @@ def participant_schedule_follow_up(
     enrolments = _supabase_rest(
         "anhi_pathway_enrolments", "GET",
         query=urlencode({
-            "select": "pathway_enrolment_id,participation_status",
+            "select": "pathway_enrolment_id,participation_status,participant_id,membership_id",
             "pathway_enrolment_id": f"eq.{pathway_enrolment_id}",
             "participation_status": "in.(enrolled,active)",
             "limit": "1",
@@ -2651,6 +2635,23 @@ def participant_schedule_follow_up(
     ) or []
     if not enrolments:
         raise HTTPException(status_code=404, detail="Active Stroke/Cognitive pathway enrolment was not found.")
+    enrolment = enrolments[0]
+    consent_filters = {
+        "select": "consent_id,consent_decision,follow_up_permission",
+        "order": "consent_date.desc,created_at.desc",
+        "limit": "1",
+    }
+    if enrolment.get("membership_id"):
+        consent_filters["membership_id"] = f"eq.{enrolment['membership_id']}"
+    else:
+        consent_filters["participant_id"] = f"eq.{enrolment['participant_id']}"
+    consent_rows = _supabase_rest(
+        "anhi_participant_consents", "GET",
+        query=urlencode(consent_filters),
+        prefer="return=representation",
+    ) or []
+    if not consent_rows or consent_rows[0].get("consent_decision") != "granted" or not consent_rows[0].get("follow_up_permission"):
+        raise HTTPException(status_code=403, detail="Documented permission for future follow-up is required before scheduling.")
     rows = _supabase_rest(
         "anhi_follow_up_schedule", "POST",
         [{
