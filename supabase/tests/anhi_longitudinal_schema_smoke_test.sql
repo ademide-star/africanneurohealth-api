@@ -2,34 +2,62 @@
 -- Executed only against the disposable PostgreSQL service in GitHub Actions.
 \set ON_ERROR_STOP on
 
-do $$
+do $
 declare
     protected_count integer;
+    table_name text;
+    privilege_name text;
+    protected_tables text[] := array[
+        'anhi_sites', 'anhi_cohorts', 'anhi_participants',
+        'anhi_participant_cohort_memberships', 'anhi_participant_consents',
+        'anhi_participant_registration_requests', 'anhi_participant_contacts',
+        'anhi_participant_accounts', 'anhi_participant_account_events',
+        'anhi_participant_sessions', 'anhi_participant_profile_versions',
+        'anhi_pathway_enrolments', 'anhi_visits', 'anhi_visit_pathways',
+        'anhi_visit_assessment_payloads', 'anhi_follow_up_schedule',
+        'anhi_follow_up_attempts', 'anhi_blood_pressure_measurements',
+        'anhi_glucose_measurements', 'anhi_vascular_risk_observations',
+        'anhi_cognitive_test_records', 'anhi_cognitive_domain_scores',
+        'anhi_functional_assessments', 'anhi_functional_domain_scores',
+        'anhi_caregiver_reports', 'anhi_clinical_outcomes', 'anhi_referrals',
+        'anhi_model_predictions', 'anhi_dataset_releases',
+        'anhi_ml_dataset_assignments', 'anhi_participant_source_links',
+        'anhi_audit_events'
+    ];
 begin
     select count(*) into protected_count
     from pg_class c
     join pg_namespace n on n.oid = c.relnamespace
     where n.nspname = 'public'
       and c.relkind = 'r'
-      and c.relname like 'anhi_%'
+      and c.relname = any(protected_tables)
       and c.relrowsecurity;
 
-    if protected_count <> 32 then
-        raise exception 'Expected 32 ANHI tables with RLS enabled, found %', protected_count;
+    if protected_count <> cardinality(protected_tables) then
+        raise exception 'Expected all % ANHI tables with RLS enabled, found %',
+            cardinality(protected_tables), protected_count;
     end if;
 
-    if has_table_privilege('anon', 'public.anhi_participants', 'select') then
-        raise exception 'anon role unexpectedly has access to participant records';
-    end if;
+    foreach table_name in array protected_tables loop
+        foreach privilege_name in array array['SELECT', 'INSERT', 'UPDATE', 'DELETE'] loop
+            if has_table_privilege('anon', format('public.%I', table_name), privilege_name) then
+                raise exception 'anon unexpectedly has % privilege on public.%',
+                    privilege_name, table_name;
+            end if;
+            if has_table_privilege('authenticated', format('public.%I', table_name), privilege_name) then
+                raise exception 'authenticated unexpectedly has % privilege on public.%',
+                    privilege_name, table_name;
+            end if;
+        end loop;
+    end loop;
 
-    if has_table_privilege('authenticated', 'public.anhi_participant_accounts', 'select') then
-        raise exception 'authenticated role unexpectedly has access to participant accounts';
-    end if;
-
-    if not has_table_privilege('service_role', 'public.anhi_participants', 'select') then
-        raise exception 'service_role is missing backend access to participant records';
-    end if;
-end $$;
+    foreach privilege_name in array array['SELECT', 'INSERT', 'UPDATE', 'DELETE'] loop
+        if not has_table_privilege('service_role', 'public.anhi_participants', privilege_name) then
+            raise exception 'service_role is missing % access to participant records',
+                privilege_name;
+        end if;
+    end loop;
+end $;
 
 begin;
 
@@ -122,13 +150,6 @@ insert into public.anhi_visits (
 returning visit_id as test_baseline_visit_id \gset
 
 
-insert into public.anhi_visit_assessment_payloads (
-    visit_id, pathway_code, payload_schema_version, assessment_data, recorded_by_role
-) values (
-    :'test_baseline_visit_id', 'stroke', '1.0',
-    '{"risk_level":"moderate","salt_frequency":"daily"}'::jsonb, 'researcher'
-);
-
 insert into public.anhi_visit_pathways (
     visit_id, participant_id, pathway_enrolment_id, pathway_code,
     pathway_assessment_type, pathway_completion_status, completed_at
@@ -140,6 +161,13 @@ insert into public.anhi_visit_pathways (
 (
     :'test_baseline_visit_id', :'test_participant_id',
     :'test_cognitive_enrolment_id', 'cognitive', 'baseline', 'submitted', now()
+);
+
+insert into public.anhi_visit_assessment_payloads (
+    visit_id, pathway_code, payload_schema_version, assessment_data, recorded_by_role
+) values (
+    :'test_baseline_visit_id', 'stroke', '1.0',
+    '{"risk_level":"moderate","salt_frequency":"daily"}'::jsonb, 'researcher'
 );
 
 insert into public.anhi_visits (
@@ -268,9 +296,11 @@ insert into public.anhi_ml_dataset_assignments (
 );
 
 insert into public.anhi_participant_source_links (
-    participant_id, source_dataset_code, source_participant_reference, mapping_status
+    participant_id, source_dataset_code, source_participant_reference,
+    mapping_status, verified_by_staff_code, verified_at
 ) values (
-    :'test_participant_id', 'TEST-SOURCE', 'SOURCE-PERSON-0001', 'verified'
+    :'test_participant_id', 'TEST-SOURCE', 'SOURCE-PERSON-0001',
+    'verified', 'TEST-STAFF', now()
 );
 
 insert into public.anhi_audit_events (
@@ -335,6 +365,60 @@ begin
         );
         raise exception 'Duplicate participant split assignment was incorrectly accepted';
     exception when unique_violation then
+        null;
+    end;
+end $$;
+
+
+-- Refused or withdrawn consent must never carry affirmative permissions.
+do $$
+begin
+    begin
+        insert into public.anhi_participant_consents (
+            participant_id, consent_type, consent_version, consent_date,
+            consent_decision, follow_up_permission
+        ) values (
+            (select participant_id from public.anhi_participants
+             where participant_code = 'ANH-TEST-0001'),
+            'initial', 'test-v1', current_date, 'refused', true
+        );
+        raise exception 'Refused consent with follow-up permission was incorrectly accepted';
+    exception when check_violation then
+        null;
+    end;
+end $$;
+
+-- A verified source link must record who verified it and when.
+do $$
+begin
+    begin
+        insert into public.anhi_participant_source_links (
+            participant_id, source_dataset_code, source_participant_reference,
+            mapping_status
+        ) values (
+            (select participant_id from public.anhi_participants
+             where participant_code = 'ANH-TEST-0001'),
+            'TEST-SOURCE', 'SOURCE-PERSON-MISSING-VERIFIER', 'verified'
+        );
+        raise exception 'Verified source link without verifier metadata was accepted';
+    exception when check_violation then
+        null;
+    end;
+end $$;
+
+-- A pathway payload must belong to a pathway actually recorded for that visit.
+do $$
+begin
+    begin
+        insert into public.anhi_visit_assessment_payloads (
+            visit_id, pathway_code, payload_schema_version,
+            assessment_data, recorded_by_role
+        ) values (
+            :'test_baseline_visit_id', 'invalid_pathway', '1.0',
+            '{}'::jsonb, 'researcher'
+        );
+        raise exception 'Payload without a matching visit pathway was accepted';
+    exception when foreign_key_violation or check_violation then
         null;
     end;
 end $$;
