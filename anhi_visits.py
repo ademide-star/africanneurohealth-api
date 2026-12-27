@@ -82,6 +82,13 @@ def _classify_pathway_assessment(history):
     )
 
 
+def _consent_allows_assessment(consent_rows, requires_follow_up=False):
+    """Baseline requires granted study consent; repeat visits also require follow-up opt-in."""
+    if not consent_rows or consent_rows[0].get("consent_decision") != "granted":
+        return False
+    return not requires_follow_up or bool(consent_rows[0].get("follow_up_permission"))
+
+
 def register_anhi_visit_routes(app, supabase_rest, require_participant,
                                require_researcher, participant_now, protocol_status):
     allowed_pathways = {"stroke", "cognitive"}
@@ -106,26 +113,14 @@ def register_anhi_visit_routes(app, supabase_rest, require_participant,
             )
         return found
 
-    def _consent_allows_followup(participant_id, pathway):
-        enrolments = supabase_rest(
-            "anhi_pathway_enrolments", "GET",
-            query=urlencode({
-                "select": "pathway_enrolment_id,membership_id",
-                "participant_id": f"eq.{participant_id}",
-                "pathway_code": f"eq.{pathway}",
-                "participation_status": "in.(enrolled,active)",
-                "limit": "1",
-            }), prefer="return=representation"
-        ) or []
-        if not enrolments:
-            return False
+    def _consent_allows_visit(participant_id, enrolment, requires_follow_up=False):
         consent_filters = {
             "select": "consent_id,follow_up_permission,consent_decision",
             "order": "consent_date.desc,created_at.desc",
             "limit": "1",
         }
-        if enrolments[0].get("membership_id"):
-            consent_filters["membership_id"] = f"eq.{enrolments[0]['membership_id']}"
+        if enrolment.get("membership_id"):
+            consent_filters["membership_id"] = f"eq.{enrolment['membership_id']}"
         else:
             consent_filters["participant_id"] = f"eq.{participant_id}"
         consent = supabase_rest(
@@ -133,7 +128,7 @@ def register_anhi_visit_routes(app, supabase_rest, require_participant,
             query=urlencode(consent_filters),
             prefer="return=representation"
         ) or []
-        return bool(consent and consent[0].get("follow_up_permission") and consent[0].get("consent_decision") == "granted")
+        return _consent_allows_assessment(consent, requires_follow_up)
 
     def _write_visit(participant_id, payload, actor_role, actor_code):
         gate = protocol_status()
@@ -153,9 +148,6 @@ def register_anhi_visit_routes(app, supabase_rest, require_participant,
                 raise HTTPException(status_code=422, detail="Site ID must be a valid UUID.")
 
         enrolments = _participant_enrolments(participant_id, requested)
-        for pathway in requested:
-            if not _consent_allows_followup(participant_id, pathway):
-                raise HTTPException(status_code=403, detail=f"Current documented consent does not permit {pathway} follow-up.")
 
         assessment_types = {}
         for pathway in requested:
@@ -170,6 +162,12 @@ def register_anhi_visit_routes(app, supabase_rest, require_participant,
                 }), prefer="return=representation"
             ) or []
             assessment_types[pathway] = _classify_pathway_assessment(history)
+
+        for pathway in requested:
+            requires_follow_up = assessment_types[pathway] == "follow_up"
+            if not _consent_allows_visit(participant_id, enrolments[pathway], requires_follow_up):
+                permission = "future follow-up" if requires_follow_up else "study participation"
+                raise HTTPException(status_code=403, detail=f"Current documented consent does not permit {pathway} {permission}.")
 
         prior = supabase_rest(
             "anhi_visits", "GET",
