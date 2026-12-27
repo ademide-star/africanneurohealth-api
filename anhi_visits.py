@@ -82,9 +82,12 @@ def _classify_pathway_assessment(history):
     )
 
 
-def _consent_allows_assessment(consent_rows, requires_follow_up=False):
-    """Baseline requires granted study consent; repeat visits also require follow-up opt-in."""
+def _consent_allows_assessment(consent_rows, pathway, requires_follow_up=False):
+    """Require consent for this pathway; repeat visits also require follow-up opt-in."""
     if not consent_rows or consent_rows[0].get("consent_decision") != "granted":
+        return False
+    approved_scopes = consent_rows[0].get("approved_data_use_scopes") or []
+    if pathway not in approved_scopes:
         return False
     return not requires_follow_up or bool(consent_rows[0].get("follow_up_permission"))
 
@@ -113,9 +116,9 @@ def register_anhi_visit_routes(app, supabase_rest, require_participant,
             )
         return found
 
-    def _consent_allows_visit(participant_id, enrolment, requires_follow_up=False):
+    def _consent_allows_visit(participant_id, enrolment, pathway, requires_follow_up=False):
         consent_filters = {
-            "select": "consent_id,follow_up_permission,consent_decision",
+            "select": "consent_id,follow_up_permission,consent_decision,approved_data_use_scopes",
             "order": "consent_date.desc,created_at.desc",
             "limit": "1",
         }
@@ -128,7 +131,7 @@ def register_anhi_visit_routes(app, supabase_rest, require_participant,
             query=urlencode(consent_filters),
             prefer="return=representation"
         ) or []
-        return _consent_allows_assessment(consent, requires_follow_up)
+        return _consent_allows_assessment(consent, pathway, requires_follow_up)
 
     def _write_visit(participant_id, payload, actor_role, actor_code):
         gate = protocol_status()
@@ -165,7 +168,7 @@ def register_anhi_visit_routes(app, supabase_rest, require_participant,
 
         for pathway in requested:
             requires_follow_up = assessment_types[pathway] == "follow_up"
-            if not _consent_allows_visit(participant_id, enrolments[pathway], requires_follow_up):
+            if not _consent_allows_visit(participant_id, enrolments[pathway], pathway, requires_follow_up):
                 permission = "future follow-up" if requires_follow_up else "study participation"
                 raise HTTPException(status_code=403, detail=f"Current documented consent does not permit {pathway} {permission}.")
 
