@@ -1017,22 +1017,6 @@ class ParticipantRecoveryConfirm(BaseModel):
     new_password: str
 
 
-class ParticipantPathwayEnrolmentRequest(BaseModel):
-    pathway_code: str
-    consent_confirmed: bool
-    consent_version: str
-    consent_date: Optional[str] = None
-    approved_data_use_scopes: list[str] = Field(default_factory=list)
-    follow_up_permission: bool = True
-    data_sharing_permission: bool = False
-    cohort_id: Optional[str] = None
-
-
-class ParticipantFollowUpScheduleRequest(BaseModel):
-    follow_up_sequence: int
-    planned_due_date: str
-
-
 class ResearcherAccessRequest(BaseModel):
     full_name: str
     email: str
