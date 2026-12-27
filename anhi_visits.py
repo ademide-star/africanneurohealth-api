@@ -68,6 +68,20 @@ def _clean_payload(value, depth=0):
     return None
 
 
+def _classify_pathway_assessment(history):
+    """Classify a new pathway encounter without promoting an unfinished baseline."""
+    if not history:
+        return "baseline"
+    latest = history[0]
+    status = latest.get("pathway_completion_status")
+    if status in {"submitted", "locked"}:
+        return "follow_up"
+    raise HTTPException(
+        status_code=409,
+        detail="An earlier pathway visit is unfinished. An authorised researcher must review or close it before another visit can be submitted.",
+    )
+
+
 def register_anhi_visit_routes(app, supabase_rest, require_participant,
                                require_researcher, participant_now, protocol_status):
     allowed_pathways = {"stroke", "cognitive"}
@@ -143,6 +157,20 @@ def register_anhi_visit_routes(app, supabase_rest, require_participant,
             if not _consent_allows_followup(participant_id, pathway):
                 raise HTTPException(status_code=403, detail=f"Current documented consent does not permit {pathway} follow-up.")
 
+        assessment_types = {}
+        for pathway in requested:
+            history = supabase_rest(
+                "anhi_visit_pathways", "GET",
+                query=urlencode({
+                    "select": "pathway_assessment_type,pathway_completion_status",
+                    "pathway_enrolment_id": f"eq.{enrolments[pathway]['pathway_enrolment_id']}",
+                    "pathway_completion_status": "neq.cancelled",
+                    "order": "created_at.desc",
+                    "limit": "1",
+                }), prefer="return=representation"
+            ) or []
+            assessment_types[pathway] = _classify_pathway_assessment(history)
+
         prior = supabase_rest(
             "anhi_visits", "GET",
             query=urlencode({
@@ -184,17 +212,7 @@ def register_anhi_visit_routes(app, supabase_rest, require_participant,
         created_pathways = []
         try:
             for pathway in requested:
-                history = supabase_rest(
-                    "anhi_visit_pathways", "GET",
-                    query=urlencode({
-                        "select": "visit_pathway_id,pathway_assessment_type",
-                        "pathway_enrolment_id": f"eq.{enrolments[pathway]['pathway_enrolment_id']}",
-                        "pathway_completion_status": "neq.cancelled",
-                        "order": "created_at.desc",
-                        "limit": "1",
-                    }), prefer="return=representation"
-                ) or []
-                assessment_type = "baseline" if not history else "follow_up"
+                assessment_type = assessment_types[pathway]
                 row = {
                     "visit_id": visit_id,
                     "participant_id": participant_id,
@@ -221,11 +239,17 @@ def register_anhi_visit_routes(app, supabase_rest, require_participant,
                     }
                     supabase_rest("anhi_visit_assessment_payloads", "POST", [assessment_row], prefer="return=minimal")
                 _write_structured_measurements(supabase_rest, visit_id, pathway, safe, payload.visit_date)
+            # Write the audit event before changing completion states. If audit
+            # persistence fails, the visit and its pathways remain visibly unfinished.
             supabase_rest(
-                "anhi_visits", "PATCH",
-                {"visit_completion_status": "submitted", "submitted_at": participant_now()},
-                query=urlencode({"visit_id": f"eq.{visit_id}", "visit_completion_status": "eq.draft"}),
-                prefer="return=minimal"
+                "anhi_audit_events", "POST",
+                [{
+                    "entity_table": "anhi_visits", "entity_id": visit_id,
+                    "action": "insert", "actor_role": actor_role,
+                    "actor_code": (actor_code or participant_id)[:120],
+                    "reason": "ANHI longitudinal visit submitted",
+                    "safe_metadata": {"visit_sequence": sequence, "pathways": requested},
+                }], prefer="return=minimal"
             )
             for item in created_pathways:
                 supabase_rest(
@@ -252,15 +276,13 @@ def register_anhi_visit_routes(app, supabase_rest, require_participant,
                             query=urlencode({"follow_up_id": f"eq.{schedules[0]['follow_up_id']}"}),
                             prefer="return=minimal"
                         )
+            # Mark the parent encounter submitted only after pathway and
+            # follow-up updates have succeeded.
             supabase_rest(
-                "anhi_audit_events", "POST",
-                [{
-                    "entity_table": "anhi_visits", "entity_id": visit_id,
-                    "action": "insert", "actor_role": actor_role,
-                    "actor_code": (actor_code or participant_id)[:120],
-                    "reason": "ANHI longitudinal visit submitted",
-                    "safe_metadata": {"visit_sequence": sequence, "pathways": requested},
-                }], prefer="return=minimal"
+                "anhi_visits", "PATCH",
+                {"visit_completion_status": "submitted", "submitted_at": participant_now()},
+                query=urlencode({"visit_id": f"eq.{visit_id}", "visit_completion_status": "eq.draft"}),
+                prefer="return=minimal"
             )
         except Exception as exc:
             # Keep partial failures visible as drafts for controlled recovery; never fabricate a completed visit.
