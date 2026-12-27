@@ -1,7 +1,8 @@
+import inspect
 import unittest
 
 import main
-from anhi_visits import _clean_payload, _classify_pathway_assessment
+from anhi_visits import _clean_payload, _classify_pathway_assessment, register_anhi_visit_routes
 
 
 class ANHILongitudinalVisitTests(unittest.TestCase):
@@ -17,6 +18,23 @@ class ANHILongitudinalVisitTests(unittest.TestCase):
             _classify_pathway_assessment([{"pathway_completion_status": "locked"}]),
             "follow_up",
         )
+
+    def test_latest_unfinished_visit_blocks_new_submission(self):
+        history = [
+            {"pathway_completion_status": "in_progress"},
+            {"pathway_completion_status": "submitted"},
+        ]
+        with self.assertRaises(main.HTTPException) as error:
+            _classify_pathway_assessment(history)
+        self.assertEqual(error.exception.status_code, 409)
+
+    def test_audit_is_written_before_completion_states(self):
+        source = inspect.getsource(register_anhi_visit_routes)
+        audit_position = source.index('"anhi_audit_events"')
+        pathway_position = source.index('"pathway_completion_status": "submitted"')
+        visit_position = source.index('"visit_completion_status": "submitted"')
+        self.assertLess(audit_position, pathway_position)
+        self.assertLess(pathway_position, visit_position)
 
     def test_unfinished_pathway_visit_blocks_new_visit(self):
         for status in ("planned", "in_progress", "not_completed"):
