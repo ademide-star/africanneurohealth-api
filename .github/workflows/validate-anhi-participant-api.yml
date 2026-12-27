@@ -10,6 +10,7 @@ on:
       - ".github/workflows/validate-anhi-participant-api.yml"
   push:
     branches:
+      - "main"
       - "docs/anhi-dementia-longitudinal-data-design"
     paths:
       - "main.py"
